@@ -1,0 +1,78 @@
+# Example fleet. Copy to terminals.yaml and customize.
+# path is MANDATORY. metaeditor is optional but strongly recommended.
+# Do not commit your real terminals.yaml.
+
+lease_ttl_sec: 120
+session_ttl_sec: 900
+session_ttl_compile_sec: 3600
+session_ttl_optimize_sec: 7200
+session_ttl_backtest_sec: 2400
+lease_heartbeat_sec: 30
+lease_heartbeat_stale_sec: 600
+release_cooldown_sec: 12
+job_stale_sec: 1800
+dialogue_max_messages: 200
+state_path: data/state.json
+official_terminal_id: official
+health_cache_sec: 5
+fanout_max: 8
+
+discord_enabled: false
+discord_webhook_url: ""
+discord_username: "Trading Orchestrator"
+discord_debounce_sec: 8
+
+auto_start_fleet: true
+auto_start_metaeditor: true
+auto_start_min_interval_sec: 20
+
+# Strategy Tester await: agents must loop orchestrator_tester_await / suite_await
+tester_poll_sec: 0.35
+tester_await_slice_sec: 25
+tester_await_mcp_safe_max_sec: 30
+tester_await_timeout_sec: 7200
+reserve_await_slice_sec: 25
+suite_await_slice_sec: 25
+tester_heartbeat_every_sec: 12
+mcp_tool_timeout_sec: 45
+activity_max_events: 250
+
+terminals:
+  - id: official
+    role: terminal
+    official: true
+    label: MetaTrader Official
+    path: C:\Program Files\MetaTrader 5
+    terminal_exe: terminal64.exe
+    url: http://127.0.0.1:22345/mcp
+    mcp_name: metatrader-terminal-official
+    token_env: ORCH_TERMINAL_OFFICIAL_TOKEN
+    capabilities: [backtest, optimize, journal, charts, trade]
+    metaeditor:
+      id: metaeditor-official
+      label: MetaEditor Official
+      path: C:\Program Files\MetaTrader 5
+      exe: metaeditor64.exe
+      url: http://127.0.0.1:22346/mcp
+      mcp_name: metaeditor-terminal-official
+      token_env: ORCH_METAEDITOR_OFFICIAL_TOKEN
+      capabilities: [compile, syntax]
+
+  # Add more satellites as needed (unique id, url, token_env, path).
+  - id: terminal1
+    role: terminal
+    label: Terminal 1
+    path: C:\Program Files\TerminalsMT5\terminal1
+    terminal_exe: terminal64.exe
+    url: http://127.0.0.1:22347/mcp
+    mcp_name: metatrader-terminal1
+    token_env: ORCH_TERMINAL_TERMINAL1_TOKEN
+    capabilities: [backtest, optimize, journal, charts, trade]
+    metaeditor:
+      id: metaeditor-terminal1
+      label: MetaEditor Terminal 1
+      path: C:\Program Files\TerminalsMT5\terminal1
+      exe: metaeditor64.exe
+      url: http://127.0.0.1:22348/mcp
+      mcp_name: metaeditor-terminal1
+      token_env: ORCH_METAEDITOR_TERMINAL1_TOKEN

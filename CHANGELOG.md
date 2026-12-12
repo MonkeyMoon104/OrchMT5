@@ -1,0 +1,66 @@
+# Changelog
+
+All notable changes to this project are documented here.
+
+## 1.6.18
+
+- Public repository hygiene: clean commit history, no private project references
+- Extract Strategy Tester guards into `tester_guards.py` (SRP)
+- Keep documentation comments as docstrings only
+
+## 1.6.17
+
+- Suite `empty_ok` requires a usable report with parsed ticks
+- Reject `ok=true` days that have all-null metrics (ghost empty success)
+
+## 1.6.16
+
+- Restart dedupe keeps newest `terminal64` PID only (twin process after restart)
+- Longer soft-wait after `missing_run_id` plus MCP-ready probe on cold satellites
+
+## 1.6.15
+
+- `tester_await` continues settling the report after stop when profit is still null
+- `stop_http.ps1` kills orphan twin orchestrator Python processes on the same repo
+
+## 1.6.14
+
+- Wait until terminal MCP accepts `initialize` after restart
+- Soft-settle `missing_run_id` on first attempt before kill
+- Suite restart uses `component=both` plus ready probe
+
+## 1.6.13
+
+- Sticky metrics fingerprint reject (identical profit/trades/ticks)
+- INI Symbol vs report Symbol mismatch reject
+- `continue_on_day_fail` plus suite `ok_count` / `fail_count` / `sigma_ok`
+
+## 1.6.12
+
+- Per-terminal INI resolve and auto-mirror into target `Profiles\Tester`
+- `tester_suite_cancel`
+- Reject EURUSD / low-tick contamination
+
+## 1.6.11
+
+- Suite rejects sticky or reused `run_id`s
+- Requires usable report (or a true empty day)
+
+## 1.6.10
+
+- Wrap whole suite day-attempt so `ReadTimeout` cannot abort remaining days
+
+## 1.6.9
+
+- Fail-fast: `terminal_process_dead`, `tester_stalled`, `suite_stalled`, `fleet_offline`
+- `fleet_shutdown(keep_official=true)`
+
+## 1.6.8
+
+- `run_and_await` auto `ensure_fleet` plus `run_id=0` restart retries
+- `release_fleet` clears all agents' leases
+- `shutdown_session.ps1` end-of-session helper
+
+## Earlier
+
+Session leases, FIFO, dialogue board, maintenance mode, Discord embeds, `ready_pack`, fanout, and MCP-safe await slices landed in the 1.6.x line before the entries above.
