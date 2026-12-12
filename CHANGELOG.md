@@ -1,12 +1,14 @@
 # Changelog
 
-All notable changes to this project are documented here.
+All notable changes to OrchMT5 (MCP MetaTrader Orchestrator) are documented here.
 
 ## 1.6.18
 
-- Public repository hygiene: clean commit history, no private project references
-- Extract Strategy Tester guards into `tester_guards.py` (SRP)
-- Keep documentation comments as docstrings only
+- Public brand: OrchMT5 / MCP MetaTrader Orchestrator
+- Repository renamed to https://github.com/MonkeyMoon104/OrchMT5
+- Clean commit history and public docs
+- Extract Strategy Tester guards into `tester_guards.py`
+- Documentation comments kept as docstrings only
 
 ## 1.6.17
 

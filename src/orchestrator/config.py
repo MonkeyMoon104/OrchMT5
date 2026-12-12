@@ -53,7 +53,7 @@ class Settings:
     official_terminal_id: str = "official"
     discord_webhook_url: str = ""
     discord_enabled: bool = True
-    discord_username: str = "Trading Orchestrator"
+    discord_username: str = "OrchMT5"
     discord_debounce_sec: float = 8.0
     auto_start_fleet: bool = True
     auto_start_metaeditor: bool = True
@@ -200,7 +200,7 @@ def load_settings(config_path: Path | None = None) -> Settings:
         official_terminal_id=official_id,
         discord_webhook_url=discord_url,
         discord_enabled=bool(discord_enabled_raw),
-        discord_username=str(raw.get("discord_username") or "Trading Orchestrator"),
+        discord_username=str(raw.get("discord_username") or "OrchMT5"),
         discord_debounce_sec=float(raw.get("discord_debounce_sec", 8.0)),
         auto_start_fleet=bool(auto_start_raw),
         auto_start_metaeditor=bool(auto_me_raw),

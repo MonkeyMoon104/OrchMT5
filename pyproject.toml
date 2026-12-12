@@ -1,7 +1,7 @@
 [project]
-name = "trading-orchestrator"
+name = "orchmt5"
 version = "1.6.18"
-description = "Multi-AI MetaTrader terminal orchestrator (MCP): fleet leases, tester suites, compile routing, ready-pack"
+description = "OrchMT5 - MCP MetaTrader Orchestrator for multi-AI MetaTrader 5 fleets"
 requires-python = ">=3.11"
 dependencies = [
   "mcp[cli]>=1.6.0",
@@ -12,6 +12,7 @@ dependencies = [
 ]
 
 [project.scripts]
+orchmt5 = "orchestrator.server:main"
 trading-orchestrator = "orchestrator.server:main"
 
 [tool.setuptools.packages.find]

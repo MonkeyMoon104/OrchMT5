@@ -1,79 +1,60 @@
-# Trading Orchestrator
+# OrchMT5
 
-Multi-AI MCP service that arbitrates exclusive access to a fleet of MetaTrader 5 terminals (and paired MetaEditor instances). Concurrent AI agents never overlap Strategy Tester / compile / journal work, and idle boxes keep receiving jobs.
+**MCP MetaTrader Orchestrator** for MetaTrader 5 fleets.
 
-Works with any MCP-capable client (Cursor, Claude Desktop, custom agents, CI). Not tied to a single IDE or EA.
+OrchMT5 is an MCP service that gives multiple AI agents safe, exclusive access to your MT5 terminals and MetaEditor instances. Agents share a fleet without colliding on Strategy Tester, compile, journals, or charts.
 
-**Current version:** `1.6.18`  
-**Default HTTP endpoint:** `http://127.0.0.1:22500/mcp`  
-**License:** MIT
+| | |
+|---|---|
+| **Product** | OrchMT5 (MCP MetaTrader Orchestrator) |
+| **Version** | 1.6.18 |
+| **HTTP endpoint** | `http://127.0.0.1:22500/mcp` |
+| **License** | MIT |
+| **Repository** | https://github.com/MonkeyMoon104/OrchMT5 |
 
----
+## Why OrchMT5
 
-## Table of contents
+When several AI agents talk to MetaTrader MCP at the same time, work collides:
 
-1. [Why this exists](#why-this-exists)
-2. [How it works](#how-it-works)
-3. [Features](#features)
-4. [Requirements](#requirements)
-5. [Quick start](#quick-start)
-6. [Configuration](#configuration)
-7. [MCP client setup](#mcp-client-setup)
-8. [Agent contract](#agent-contract)
-9. [Strategy Tester suites](#strategy-tester-suites)
-10. [Fleet process control](#fleet-process-control)
-11. [Security](#security)
-12. [Scripts](#scripts)
-13. [Development](#development)
-14. [Changelog](#changelog)
-
----
-
-## Why this exists
-
-Raw parallel MCP calls to MetaTrader collide when two agents share the same terminal:
-
-- Strategy Tester starts overwrite each other
+- Strategy Tester runs overwrite each other
 - Compile jobs race MetaEditor
-- Journals / charts become inconsistent
-- Agents invent long sleeps and hit MCP hard-timeouts (~30s)
+- Journals and charts become inconsistent
+- Long blocking waits hit MCP client timeouts (~30 seconds)
 
-This orchestrator sits in front of your terminals and provides:
+OrchMT5 sits in front of your terminals and provides:
 
 - Exclusive **session leases** (sticky TTL by work kind)
-- **Routing** (compile on official; backtests prefer satellites)
-- **MCP-safe await slices** (~25s) so clients never block past hard-timeouts
+- Smart **routing** (compile on the official terminal; backtests prefer satellites)
+- **MCP-safe await slices** (~25 seconds) so clients can poll safely
 - Background **multi-INI suites** with contamination guards
-- FIFO wait line, dialogue board, maintenance mode, optional Discord embeds
+- FIFO wait line, agent dialogue board, maintenance mode, optional Discord alerts
 
----
+Any MCP-capable client can connect (IDE agents, desktop apps, custom bots, CI). OrchMT5 is not tied to one IDE or one Expert Advisor.
 
 ## How it works
 
 ```text
-  AI Agent A ──┐
-  AI Agent B ──┼──> Orchestrator HTTP :22500/mcp
-  AI Agent C ──┘         │
-                         ├── lease / FIFO / heartbeat
-                         ├── proxy compile / tester / charts
-                         ▼
-              ┌──────────────────────────┐
-              │  official (MetaEditor)   │
-              │  terminal1 .. terminalN  │
-              └──────────────────────────┘
+  AI Agent A  --+
+  AI Agent B  --+-->  OrchMT5  :22500/mcp
+  AI Agent C  --+         |
+                          +-- lease / FIFO / heartbeat
+                          +-- proxy compile / tester / charts
+                          v
+                 +--------------------------+
+                 | official (MetaEditor)    |
+                 | terminal1 .. terminalN   |
+                 +--------------------------+
 ```
 
-1. An agent calls `orchestrator_status` (or `ready_pack`).
-2. The orchestrator reserves one terminal with a sticky session lease.
-3. Work goes through orchestrator tools (`compile_file`, `tester_run_suite`, …) or, when needed, via `mcp_tool` proxy to the leased box.
-4. The agent heartbeats while holding the lease; near TTL end it may `extend_session`.
-5. When the whole session ends, the agent calls `release_terminal` / `release_all`.
+1. The agent checks status (or calls `ready_pack`).
+2. OrchMT5 reserves one terminal with a sticky session lease.
+3. Work goes through OrchMT5 tools (`compile_file`, `tester_run_suite`, and related APIs).
+4. The agent sends heartbeats while holding the lease.
+5. When the session is finished, the agent releases the lease.
 
-State lives in `data/state.json` (gitignored). Secrets live in `config/tokens.env` (gitignored).
+Runtime state is stored in `data/state.json` (gitignored). Secrets live in `config/tokens.env` (gitignored).
 
-See also [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [AGENTS.md](AGENTS.md).
-
----
+More detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [AGENTS.md](AGENTS.md).
 
 ## Features
 
@@ -83,29 +64,25 @@ See also [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [AGENTS.md](AGENTS.md)
 | Routing | Compile only on official; tests prefer non-official |
 | Ready pack | One call: fleet wake + health + reserve + connection |
 | Fanout | Reserve N free boxes for parallel backtests |
-| Await slices | `tester_await` / `suite_await` / `reserve_await` return in ~25s with `continue_await` |
-| Suites | Sequential multi-INI OOS with restart/retry, INI mirror, contamination reject |
-| Guards | Reject EURUSD / low-tick ghosts, sticky identical metrics, null-profit "ok" days |
-| Process | Start/stop/restart `terminal64` / MetaEditor; hold-down after explicit stop |
-| Ops | FIFO wait, dialogue board, maintenance mode, activity log, Discord embeds |
-| Cleanup | `release_fleet`, `fleet_shutdown`, `shutdown_session.ps1` |
-
----
+| Await slices | Short returns with `continue_await` so clients stay under MCP timeouts |
+| Suites | Sequential multi-INI runs with restart, INI mirror, contamination checks |
+| Guards | Reject bad EURUSD fallback days, sticky metrics, null-profit false successes |
+| Process control | Start / stop / restart `terminal64` and MetaEditor |
+| Ops | FIFO wait, dialogue board, maintenance mode, activity log, Discord |
+| Cleanup | Fleet release, fleet shutdown, end-of-session script |
 
 ## Requirements
 
 - Windows (MetaTrader 5 is Windows-first)
-- Python **3.11+**
-- One or more MT5 installs with MCP bridges already listening (URLs you put in `terminals.yaml`)
-- Network loopback access to those MCP ports
-
----
+- Python 3.11 or newer
+- One or more MT5 installs with MCP bridges already listening
+- Loopback access to those MCP ports
 
 ## Quick start
 
 ```powershell
-git clone https://github.com/MonkeyMoon104/Orchestrator-terminalsmt5.git
-cd Orchestrator-terminalsmt5
+git clone https://github.com/MonkeyMoon104/OrchMT5.git
+cd OrchMT5
 
 python -m venv .venv
 .\.venv\Scripts\pip install -r requirements.txt
@@ -114,7 +91,7 @@ copy config\terminals.example.yaml config\terminals.yaml
 copy config\tokens.env.example config\tokens.env
 ```
 
-1. Edit `config/terminals.yaml` with your install paths, MCP URLs, and unique `id`s.
+1. Edit `config/terminals.yaml` with install paths, MCP URLs, and unique ids.
 2. Edit `config/tokens.env` with bearer tokens matching each `token_env`.
 3. Smoke test:
 
@@ -123,7 +100,7 @@ $env:PYTHONPATH = "src"
 .\.venv\Scripts\python scripts\smoke_test.py
 ```
 
-4. Start always-on HTTP:
+4. Start the HTTP service:
 
 ```powershell
 .\scripts\start_http.ps1
@@ -134,12 +111,10 @@ $env:PYTHONPATH = "src"
 Stop cleanly:
 
 ```powershell
-.\scripts\stop_http.ps1              # orchestrator only
-.\scripts\shutdown_session.ps1       # orchestrator + all fleet MT packages
-.\scripts\stop_satellites.ps1        # satellites only (keep official)
+.\scripts\stop_http.ps1           # OrchMT5 only
+.\scripts\shutdown_session.ps1    # OrchMT5 + all fleet MT packages
+.\scripts\stop_satellites.ps1     # satellites only (keep official)
 ```
-
----
 
 ## Configuration
 
@@ -154,7 +129,7 @@ data/                           # runtime state (gitignored except .gitkeep)
 src/orchestrator/               # Python package
 scripts/                        # start / stop / smoke / tests
 docs/                           # architecture notes
-AGENTS.md                       # mandatory agent contract
+AGENTS.md                       # agent usage contract
 ```
 
 ### Fleet YAML (excerpt)
@@ -166,16 +141,9 @@ session_ttl_compile_sec: 3600
 session_ttl_optimize_sec: 7200
 session_ttl_backtest_sec: 2400
 lease_heartbeat_stale_sec: 600
-release_cooldown_sec: 12
 official_terminal_id: official
-health_cache_sec: 5
-fanout_max: 8
-tester_poll_sec: 0.35
 tester_await_slice_sec: 25
-reserve_await_slice_sec: 25
-suite_await_slice_sec: 25
 auto_start_fleet: true
-auto_start_metaeditor: true
 
 terminals:
   - id: official
@@ -195,9 +163,9 @@ terminals:
       exe: metaeditor64.exe
 ```
 
-Every terminal **must** have `path` (folder containing `terminal64.exe`). A paired `metaeditor` block is strongly recommended.
+Every terminal must have `path` (folder with `terminal64.exe`). A paired `metaeditor` block is strongly recommended.
 
-Optional env override: `ORCH_TERMINALS_CONFIG=/path/to/custom.yaml`.
+Optional override: `ORCH_TERMINALS_CONFIG=/path/to/custom.yaml`.
 
 ### Tokens
 
@@ -214,15 +182,13 @@ Never commit real tokens. Discord is optional.
 
 | Kind | Behavior |
 |------|----------|
-| `test` / `backtest` / `optimize` | Prefer non-official; official only if necessary or `allow_official` |
+| `test` / `backtest` / `optimize` | Prefer non-official; official only if needed or allowed |
 | `compile` / `compile_and_test` | Official MetaEditor-paired terminal only |
 | `any` | Latency-based |
 
----
-
 ## MCP client setup
 
-### HTTP (recommended for multi-agent)
+### HTTP (recommended)
 
 Register a streamable HTTP MCP server at:
 
@@ -231,30 +197,28 @@ Register a streamable HTTP MCP server at:
 ### Stdio
 
 ```json
-"trading-orchestrator": {
-  "command": "C:/path/to/Orchestrator-terminalsmt5/.venv/Scripts/python.exe",
+"orchmt5": {
+  "command": "C:/path/to/OrchMT5/.venv/Scripts/python.exe",
   "args": ["-m", "orchestrator"],
-  "cwd": "C:/path/to/Orchestrator-terminalsmt5",
+  "cwd": "C:/path/to/OrchMT5",
   "env": {
-    "PYTHONPATH": "C:/path/to/Orchestrator-terminalsmt5/src"
+    "PYTHONPATH": "C:/path/to/OrchMT5/src"
   }
 }
 ```
 
----
+Tool names keep the `orchestrator_*` prefix for API stability.
 
 ## Agent contract
 
 Full rules: [AGENTS.md](AGENTS.md). Short version:
 
-1. `orchestrator_status` first. If `maintenance.active`, wait/poll.
+1. Call `orchestrator_status` first. If maintenance is active, wait.
 2. Prefer `orchestrator_ready_pack(agent_id, work_kind=...)`.
-3. Hold **one session lease** for the whole session. Heartbeat. Release once at the end.
-4. For 2+ backtests: `tester_run_suite` then loop `tester_suite_await` until `finished=true`.
-5. For single BT: loop `tester_await`. If `continue_await=true`, re-call immediately (no long sleeps).
-6. Do not bypass the orchestrator with direct shared-fleet MCP calls.
-
----
+3. Hold one session lease for the whole session. Heartbeat. Release once at the end.
+4. For 2+ backtests: `tester_run_suite`, then loop `tester_suite_await` until finished.
+5. For a single backtest: loop `tester_await`. If `continue_await` is true, call again immediately.
+6. Do not bypass OrchMT5 with direct shared-fleet MCP calls.
 
 ## Strategy Tester suites
 
@@ -264,110 +228,95 @@ while True:
     s = orchestrator_tester_suite_await(agent_id=..., suite_id=r.suite_id)
     if s.finished:
         break
-    # continue_await -> call again now
 ```
 
-Behavior highlights (v1.6.12+):
+Highlights:
 
-- Bare INI names resolve under the **target** terminal `MQL5\Profiles\Tester`
+- Bare INI names resolve under the target terminal `MQL5\Profiles\Tester`
 - Missing INIs can auto-mirror from other Terminal trees
 - Foreign absolute paths remap into the leased box
-- Suite rejects EURUSD / low-tick contamination, symbol mismatch, sticky identical metrics
-- `empty_ok` requires a usable report with parsed ticks (null metrics are not "empty success")
-- Optional `continue_on_day_fail=true` keeps Master sweeps alive after a bad day
-
----
+- Contaminated or sticky reports are rejected
+- Optional `continue_on_day_fail=true` keeps multi-day sweeps alive after a bad day
 
 ## Fleet process control
 
 | Tool / script | Purpose |
 |---------------|---------|
-| `orchestrator_terminal_process` | status / start / stop / restart (`terminal`, `metaeditor`, or `both`) |
+| `orchestrator_terminal_process` | status / start / stop / restart |
 | `orchestrator_ensure_fleet` | Start stopped packages that are not held down |
-| `orchestrator_fleet_shutdown` | Release leases + stop packages (`keep_official=true` optional) |
-| `scripts/shutdown_session.ps1` | Stop HTTP + close all MT packages |
+| `orchestrator_fleet_shutdown` | Release leases and stop packages |
+| `scripts/shutdown_session.ps1` | Stop OrchMT5 HTTP and close all MT packages |
 | `scripts/stop_satellites.ps1` | Stop satellites only |
 
-**Hold-down:** an explicit `stop` marks that component so auto-start will not revive it until you `start` / `restart` / clear hold. After `shutdown_session.ps1`, satellites may stay held down until you start them again intentionally.
-
----
+An explicit stop sets hold-down so auto-start will not revive that component until you start it again on purpose.
 
 ## Security
 
-- Do **not** commit `config/terminals.yaml`, `config/tokens.env`, `.env`, or `data/state.json`
-- Only `*.example*` templates belong in git
-- Bearer tokens protect local MetaTrader MCP endpoints: treat them as credentials
-- Prefer loopback URLs; do not expose `:22500` or terminal MCP ports to the public internet without a reverse proxy and auth you control
+- Do not commit `config/terminals.yaml`, `config/tokens.env`, `.env`, or `data/state.json`
+- Only example templates belong in git
+- Treat MCP bearer tokens and Discord webhooks as secrets
+- Keep OrchMT5 and terminal MCP ports on loopback unless you add auth you control
 
 See [SECURITY.md](SECURITY.md).
-
----
 
 ## Scripts
 
 | Script | Purpose |
 |--------|---------|
-| `scripts/start_http.ps1` | Start orchestrator on `:22500` |
-| `scripts/stop_http.ps1` | Stop listener + orphan python twins |
+| `scripts/start_http.ps1` | Start OrchMT5 on `:22500` |
+| `scripts/stop_http.ps1` | Stop the listener and orphan processes |
 | `scripts/shutdown_session.ps1` | Full session teardown |
 | `scripts/stop_satellites.ps1` | Stop non-official packages |
-| `scripts/smoke_test.py` | Local lease / maintenance smoke |
-| `scripts/test_*.py` | Guard / settle unit checks |
-
----
+| `scripts/smoke_test.py` | Local lease / maintenance smoke test |
+| `scripts/test_*.py` | Guard and settle checks |
 
 ## Development
 
 ```powershell
 $env:PYTHONPATH = "src"
-.\.venv\Scripts\python -m orchestrator          # stdio
-.\scripts\start_http.ps1                        # HTTP
+.\.venv\Scripts\python -m orchestrator
+.\scripts\start_http.ps1
 .\.venv\Scripts\python scripts\test_suite_guards_v1613.py
 ```
 
-Package layout under `src/orchestrator/`:
+Python package layout under `src/orchestrator/`:
 
 | Module | Role |
 |--------|------|
 | `models.py` | Domain models |
-| `routing.py` | `work_kind` / official selection |
+| `routing.py` | Work-kind selection |
 | `engine.py` | Orchestration use-cases |
+| `tester_guards.py` | Report parsing and contamination checks |
 | `server.py` | MCP tool surface |
-| `processctl.py` | Windows process start/stop |
+| `processctl.py` | Windows process control |
 | `mcp_bridge.py` | Downstream MCP client |
-| `notify/discord.py` | Optional embeds |
+| `notify/discord.py` | Optional Discord embeds |
 | `store.py` | Persistent state |
 
 Contributions: [CONTRIBUTING.md](CONTRIBUTING.md).
 
----
-
 ## Changelog
 
-See [CHANGELOG.md](CHANGELOG.md) for release notes (`v1.6.8` … `v1.6.18`).
-
----
+See [CHANGELOG.md](CHANGELOG.md).
 
 ## MCP tools (overview)
 
 | Tool | Purpose |
 |------|---------|
-| `orchestrator_status` | Fleet + leases + maintenance |
+| `orchestrator_status` | Fleet, leases, maintenance |
 | `orchestrator_health_check` | Probe terminals |
 | `orchestrator_ready_pack` | Wake + reserve + connection |
 | `orchestrator_reserve_terminal` | Session lease / FIFO |
-| `orchestrator_reserve_fanout` | Parallel BT boxes |
+| `orchestrator_reserve_fanout` | Parallel backtest boxes |
 | `orchestrator_reserve_await` | Slice-wait for a free box |
-| `orchestrator_heartbeat` / `extend_session` | Keep sticky lease alive |
+| `orchestrator_heartbeat` / `extend_session` | Keep the sticky lease alive |
 | `orchestrator_release_terminal` / `release_all` / `release_fleet` | Free leases |
-| `orchestrator_tester_run_suite` / `suite_await` / `suite_status` / `suite_cancel` | Multi-INI OOS |
-| `orchestrator_tester_run_and_await` / `tester_await` / `tester_report` | Single BT |
+| `orchestrator_tester_run_suite` / `suite_await` / `suite_status` / `suite_cancel` | Multi-INI runs |
+| `orchestrator_tester_run_and_await` / `tester_await` / `tester_report` | Single backtest |
 | `orchestrator_compile_file` | MetaEditor compile on official |
-| `orchestrator_mcp_tool` | Generic proxy to leased MCP |
+| `orchestrator_mcp_tool` | Generic proxy to the leased MCP |
 | `orchestrator_terminal_process` / `ensure_fleet` / `fleet_shutdown` | Process control |
 | `orchestrator_dialogue_*` / `maintenance_*` / `activity_log` / `ping` | Ops extras |
-
----
 
 ## License
 

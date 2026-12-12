@@ -26,7 +26,7 @@ def _path_ok(path: str, exe_name: str) -> bool:
     return (folder / exe_name).exists()
 
 
-def probe_http(url: str, token: str = "", timeout_sec: float = 3.0, client_name: str = "trading-orchestrator") -> tuple[bool, Optional[float], str]:
+def probe_http(url: str, token: str = "", timeout_sec: float = 3.0, client_name: str = "orchmt5") -> tuple[bool, Optional[float], str]:
     started = time.perf_counter()
     headers = {}
     if token:

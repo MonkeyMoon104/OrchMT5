@@ -15,39 +15,22 @@ _engine = OrchestratorEngine(_settings)
 _boot = _engine.refresh_health()
 
 mcp = MCPServer(
-    "trading-orchestrator",
+    "orchmt5",
     version=__version__,
     instructions=(
-        "Multi-AI Trading Orchestrator for MetaTrader terminals (v1.6.18). "
-        "Any AI agent (not a single IDE) may connect via MCP. "
-        "Check orchestrator_status first: if maintenance.active, wait and poll until it clears. "
-        "Reserve SESSION leases (session=true), hold for the whole work session, heartbeat, release once. "
-        "PREFERRED for 2+ backtests: orchestrator_tester_run_suite(config_paths) then LOOP "
-        "orchestrator_tester_suite_await(suite_id) until finished=true (MCP-safe slices; avoids Cursor flags). "
-        "config_paths/labels accept JSON-array string OR native list. "
-        "Suite status/await return flat metrics by default (include_reports=false); full via tester_report(run_id). "
-        "Bare INI names resolve under THAT terminal's MQL5\\Profiles\\Tester (auto-mirror from other Terminal trees if missing). "
-        "Foreign absolute INI paths are remapped into the target terminal (no more satellite access-prohibited). "
-        "Single BT: orchestrator_tester_run_and_await then LOOP orchestrator_tester_await until finished "
-        "(MCP-safe ~25s slices; if continue_await re-call immediately - no AwaitShell). "
-        "v1.6.18: suite empty_ok requires usable report + parsed ticks (reject null-metrics ok=true ghosts); "
-        "v1.6.16: restart dedupe twin terminal64; longer missing_run_id soft-wait + MCP-ready on cold satellites; "
-        "v1.6.15: tester_await post-stop report settle when profit still None; stop_http kills orphan orch twins; "
-        "v1.6.14: post-restart MCP-ready wait; missing_run_id soft-settle before kill; suite restart uses both+ready; "
-        "v1.6.13: sticky-report metrics fingerprint; INI Symbol mismatch reject; continue_on_day_fail; suite ok/fail/sigma summary; "
-        "v1.6.12: per-terminal INI resolve/mirror; suite_cancel; reject EURUSD/low-tick contamination; "
-        "v1.6.11: suite rejects sticky/reused run_ids + requires usable report (or empty day); v1.6.10: suite day-attempt wraps resolve/busy/start/await so ReadTimeout does not abort remaining days; v1.6.9: fail-fast terminal_process_dead / tester_stalled / suite_stalled / fleet_offline; fleet_shutdown(keep_official=true); v1.6.8: run_and_await auto ensure_fleet + retries run_id=0 (restart×3) like suite; "
-        "orchestrator_release_fleet clears ALL agents' leases; orchestrator_fleet_shutdown stops packages. "
-        "tester_busy / tester_still_started → await previous_run_id first. "
-        "If MCP -32001 mid-await: orchestrator_tester_last / tester_status(run_id='') recovers run_id. "
-        "Busy fleet / official held: LOOP orchestrator_reserve_await (also MCP-safe ~25s slices; "
-        "continue_await → re-call immediately; long timeout_sec is OK - never blocks past MCP hard-timeout). "
-        "Sticky TTL by work_kind: backtest~40m, compile~60m, optimize~120m. "
-        "extend_session adds headroom; heartbeat preserves it (never shrinks extended deadline). "
-        "Fast path: orchestrator_ready_pack. Parallel BT: reserve_fanout then release_all. "
-        "MCP proxy: orchestrator_mcp_tool / orchestrator_compile_file. "
-        "Routing: backtest prefers non-official; compile|compile_and_test = official only. "
-        "HTTP default :22500/mcp (NOT 22400). End session: scripts/shutdown_session.ps1."
+        "OrchMT5 (MCP MetaTrader Orchestrator) v1.6.18. "
+        "Coordinates exclusive access to a MetaTrader 5 terminal fleet for multiple AI agents. "
+        "Always call orchestrator_status first; if maintenance.active, wait until it clears. "
+        "Reserve a session lease (session=true), hold it for the whole session, heartbeat, release once. "
+        "For 2+ backtests prefer orchestrator_tester_run_suite then loop orchestrator_tester_suite_await "
+        "until finished=true. config_paths may be a JSON array string or a native list. "
+        "Suite status returns flat metrics by default; full reports via orchestrator_tester_report. "
+        "Bare INI names resolve under the target terminal MQL5\\Profiles\\Tester and can auto-mirror. "
+        "For a single backtest use orchestrator_tester_run_and_await then loop orchestrator_tester_await. "
+        "Await tools return in short MCP-safe slices; if continue_await is true, call again immediately. "
+        "Compile and compile_and_test use the official MetaEditor-paired terminal only. "
+        "Backtests prefer satellites. Fast start: orchestrator_ready_pack. Parallel boxes: reserve_fanout. "
+        "HTTP default http://127.0.0.1:22500/mcp. End session with scripts/shutdown_session.ps1."
     ),
 )
 

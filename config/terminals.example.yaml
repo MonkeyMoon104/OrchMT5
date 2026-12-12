@@ -19,7 +19,7 @@ fanout_max: 8
 
 discord_enabled: false
 discord_webhook_url: ""
-discord_username: "Trading Orchestrator"
+discord_username: "OrchMT5"
 discord_debounce_sec: 8
 
 auto_start_fleet: true

@@ -1,17 +1,19 @@
-# Contributing
+# Contributing to OrchMT5
 
-Thanks for helping improve the Trading Orchestrator.
+Thanks for helping improve OrchMT5 (MCP MetaTrader Orchestrator).
 
 ## Ground rules
 
 1. Do not commit secrets (`tokens.env`, real webhooks, personal absolute paths in tracked files).
-2. Keep public docs free of private project codenames and personal machine details.
-3. Do not use the Unicode em dash character (`U+2014`). Prefer `-`, `:`, or parentheses.
-4. Prefer small, focused PRs with a clear problem statement.
+2. Keep public docs free of private project details and machine-specific paths.
+3. Prefer small, focused pull requests with a clear problem statement.
+4. Keep API tool names stable (`orchestrator_*`) unless a breaking change is intentional and documented.
 
 ## Setup
 
 ```powershell
+git clone https://github.com/MonkeyMoon104/OrchMT5.git
+cd OrchMT5
 python -m venv .venv
 .\.venv\Scripts\pip install -r requirements.txt
 copy config\terminals.example.yaml config\terminals.yaml
@@ -31,9 +33,10 @@ $env:PYTHONPATH = "src"
 ## Code layout
 
 - `src/orchestrator/engine.py` - orchestration use-cases
+- `src/orchestrator/tester_guards.py` - report parsing and contamination checks
 - `src/orchestrator/server.py` - MCP tool definitions
 - `src/orchestrator/processctl.py` - Windows process control
-- `AGENTS.md` - agent contract (keep in sync with tool behavior)
+- `AGENTS.md` - agent contract (keep aligned with tool behavior)
 - `CHANGELOG.md` - user-facing release notes
 
 ## Version bumps

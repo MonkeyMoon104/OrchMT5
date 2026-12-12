@@ -1,7 +1,7 @@
 ﻿$ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 $port = if ($env:ORCH_HTTP_PORT) { [int]$env:ORCH_HTTP_PORT } else { 22500 }
-Write-Host "Stopping trading-orchestrator on port $port ..."
+Write-Host "Stopping orchmt5 on port $port ..."
 
 function Get-ListenPids([int]$listenPort) {
     $conns = Get-NetTCPConnection -LocalPort $listenPort -State Listen -ErrorAction SilentlyContinue

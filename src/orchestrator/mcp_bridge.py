@@ -26,7 +26,7 @@ class McpBridge:
         token: str = "",
         *,
         timeout_sec: float = 30.0,
-        client_name: str = "trading-orchestrator",
+        client_name: str = "orchmt5",
     ) -> None:
         self.url = (url or "").rstrip("/")
         self.token = (token or "").strip()

@@ -42,11 +42,11 @@ if ($pids.Count -gt 0) {
     Start-Sleep -Milliseconds 400
     $pids = Get-ListenerPids $port
     if ($keep -and $pids.Count -gt 0) {
-        Write-Host "trading-orchestrator already running on http://127.0.0.1:$port/mcp (PID $($pids -join ', '))"
+        Write-Host "orchmt5 already running on http://127.0.0.1:$port/mcp (PID $($pids -join ', '))"
         exit 0
     }
 }
 
-Write-Host "Starting trading-orchestrator on http://127.0.0.1:$port/mcp"
+Write-Host "Starting orchmt5 on http://127.0.0.1:$port/mcp"
 Set-Location $Root
 & $py -m orchestrator

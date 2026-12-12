@@ -25,12 +25,12 @@ class DiscordNotifier:
         webhook_url: str = "",
         *,
         enabled: bool = True,
-        username: str = "Trading Orchestrator",
+        username: str = "OrchMT5",
         debounce_sec: float = 8.0,
     ) -> None:
         self.webhook_url = (webhook_url or "").strip()
         self.enabled = bool(enabled and self.webhook_url)
-        self.username = username or "Trading Orchestrator"
+        self.username = username or "OrchMT5"
         self.debounce_sec = max(0.0, float(debounce_sec))
         self._last_keys: dict[str, float] = {}
         self._lock = threading.Lock()
@@ -262,7 +262,7 @@ class DiscordNotifier:
                     "color": color,
                     "fields": fields or [],
                     "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    "footer": {"text": "Trading Orchestrator · multi-AI"},
+                    "footer": {"text": "OrchMT5"},
                 }
             ],
         }
