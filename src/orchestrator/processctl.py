@@ -1,15 +1,159 @@
 """Windows process control for terminal64 and MetaEditor64."""
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import subprocess
 import time
+from ctypes import wintypes
 from pathlib import Path
 from typing import Any, Optional
 
 _PROC_CACHE: dict[str, Any] = {"at": 0.0, "rows": []}
 _PROC_CACHE_TTL = 2.0
+
+# Win32 ShowWindow / SetWindowPos (background start without focus steal).
+_SW_SHOWNOACTIVATE = 4
+_SW_SHOWMINNOACTIVE = 7
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
+_SWP_NOACTIVATE = 0x0010
+_HWND_BOTTOM = 1
+_STARTF_USESHOWWINDOW = 0x00000001
+_CREATE_NEW_PROCESS_GROUP = 0x00000200
+
+
+def _demote_windows_for_pid(pid: int, *, minimized: bool = True) -> dict[str, Any]:
+    """Push all top-level windows of pid to background without activating them.
+
+    Used after start/restart so satellite MT5 packages do not jump over the
+    user's foreground apps (Cursor, browser, etc.).
+    """
+    if os.name != "nt" or int(pid or 0) <= 0:
+        return {"ok": True, "skipped": True, "touched": 0, "pid": int(pid or 0)}
+
+    user32 = ctypes.windll.user32
+    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+    show_cmd = _SW_SHOWMINNOACTIVE if minimized else _SW_SHOWNOACTIVATE
+    touched = {"n": 0}
+    target_pid = int(pid)
+
+    @WNDENUMPROC
+    def _enum_cb(hwnd, _lparam):  # type: ignore[misc]
+        proc_id = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(proc_id))
+        if int(proc_id.value) != target_pid:
+            return True
+        # Demote every top-level HWND so splash/main never steal focus.
+        user32.ShowWindow(hwnd, show_cmd)
+        user32.SetWindowPos(
+            hwnd,
+            _HWND_BOTTOM,
+            0,
+            0,
+            0,
+            0,
+            _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE,
+        )
+        touched["n"] += 1
+        return True
+
+    try:
+        user32.EnumWindows(_enum_cb, 0)
+        return {"ok": True, "touched": int(touched["n"]), "pid": target_pid, "minimized": bool(minimized)}
+    except Exception as exc:
+        return {
+            "ok": False,
+            "touched": int(touched["n"]),
+            "pid": target_pid,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+
+def foreground_info() -> dict[str, Any]:
+    """Return the current foreground HWND + owning PID (Windows only)."""
+    if os.name != "nt":
+        return {"ok": True, "skipped": True, "pid": 0, "hwnd": 0}
+    user32 = ctypes.windll.user32
+    hwnd = int(user32.GetForegroundWindow() or 0)
+    pid = wintypes.DWORD()
+    if hwnd:
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    title = ""
+    if hwnd:
+        buf = ctypes.create_unicode_buffer(512)
+        user32.GetWindowTextW(hwnd, buf, 512)
+        title = buf.value or ""
+    return {
+        "ok": True,
+        "hwnd": hwnd,
+        "pid": int(pid.value) if hwnd else 0,
+        "title": title[:120],
+    }
+
+
+def demote_process_windows(install_path: str, exe_name: str, *, minimized: bool = True) -> dict[str, Any]:
+    """Demote every running matching exe PID (no focus / preferably minimized)."""
+    st = process_status(install_path, exe_name, refresh=True)
+    results: list[dict[str, Any]] = []
+    for row in st.get("processes") or []:
+        pid = int(row.get("pid") or 0)
+        if pid > 0:
+            results.append(_demote_windows_for_pid(pid, minimized=minimized))
+    fg = foreground_info()
+    mt_pids = {int(p.get("pid") or 0) for p in (st.get("processes") or [])}
+    stole = bool(fg.get("pid") and int(fg["pid"]) in mt_pids)
+    return {
+        "ok": True,
+        "action": "demote_windows",
+        "results": results,
+        "touched_total": sum(int(r.get("touched") or 0) for r in results),
+        "foreground": fg,
+        "stole_focus": stole,
+        **{k: st[k] for k in ("install_path", "exe_name", "exe_path", "running", "processes") if k in st},
+    }
+
+
+def _poll_demote_after_start(
+    install_path: str,
+    exe_name: str,
+    *,
+    started_pid: int,
+    wait_sec: float = 6.0,
+    minimized: bool = True,
+) -> dict[str, Any]:
+    """MT5 creates the main window a bit after CreateProcess; retry demote briefly."""
+    deadline = time.time() + max(0.5, float(wait_sec))
+    last: dict[str, Any] = {"ok": True, "touched": 0, "pid": int(started_pid or 0)}
+    attempts = 0
+    while time.time() < deadline:
+        attempts += 1
+        st = process_status(install_path, exe_name, refresh=True)
+        pids = [int(p.get("pid") or 0) for p in (st.get("processes") or []) if int(p.get("pid") or 0) > 0]
+        if not pids and started_pid > 0:
+            pids = [int(started_pid)]
+        touched = 0
+        for pid in pids:
+            last = _demote_windows_for_pid(pid, minimized=minimized)
+            touched += int(last.get("touched") or 0)
+        if touched > 0:
+            return {
+                "ok": True,
+                "touched": touched,
+                "attempts": attempts,
+                "pids": pids,
+                "last": last,
+            }
+        time.sleep(0.35)
+    return {
+        "ok": True,
+        "touched": 0,
+        "attempts": attempts,
+        "pids": [int(started_pid)] if started_pid else [],
+        "last": last,
+        "note": "no_hwnd_yet",
+    }
 
 
 def _norm(p: str | Path) -> str:
@@ -150,28 +294,65 @@ def stop_process(install_path: str, exe_name: str, timeout_sec: float = 8.0) -> 
     }
 
 
-def start_process(install_path: str, exe_name: str) -> dict[str, Any]:
+def start_process(
+    install_path: str,
+    exe_name: str,
+    *,
+    background: bool = True,
+    demote_wait_sec: float = 6.0,
+) -> dict[str, Any]:
+    """Start a package executable if not already running.
+
+    On Windows, ``background=True`` (default) launches with
+    ``SW_SHOWMINNOACTIVE`` so the new MT5/MetaEditor window does not steal
+    foreground focus from Cursor or other apps, then polls briefly to demote
+    any HWND that appears after CreateProcess.
+    """
     st = process_status(install_path, exe_name, refresh=True)
     if not st["exe_exists"]:
         return {"ok": False, "error": "exe_not_found", **st}
     if st["running"]:
-        return {"ok": True, "action": "start", "already_running": True, **st}
-    exe = Path(st["exe_path"])
-    try:
-        proc = subprocess.Popen(
-            [str(exe)],
-            cwd=str(exe.parent),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            shell=False,
-        )
-
-        time.sleep(2.0)
-        st2 = process_status(install_path, exe_name, refresh=True)
         return {
             "ok": True,
             "action": "start",
+            "already_running": True,
+            "background": bool(background),
+            **st,
+        }
+    exe = Path(st["exe_path"])
+    try:
+        popen_kwargs: dict[str, Any] = {
+            "cwd": str(exe.parent),
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "stdin": subprocess.DEVNULL,
+            "shell": False,
+        }
+        if os.name == "nt":
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= _STARTF_USESHOWWINDOW
+            si.wShowWindow = _SW_SHOWMINNOACTIVE if background else _SW_SHOWNOACTIVATE
+            popen_kwargs["startupinfo"] = si
+            popen_kwargs["creationflags"] = _CREATE_NEW_PROCESS_GROUP
+
+        proc = subprocess.Popen([str(exe)], **popen_kwargs)
+        time.sleep(1.2)
+        demote: dict[str, Any] | None = None
+        if background and os.name == "nt":
+            demote = _poll_demote_after_start(
+                install_path,
+                exe_name,
+                started_pid=int(proc.pid or 0),
+                wait_sec=float(demote_wait_sec),
+                minimized=True,
+            )
+        st2 = process_status(install_path, exe_name, refresh=True)
+        return {
+            "ok": bool(st2["running"]),
+            "action": "start",
             "started_pid": proc.pid,
+            "background": bool(background),
+            "demote": demote,
             **st2,
         }
     except Exception as exc:
@@ -214,22 +395,30 @@ def _dedupe_processes(install_path: str, exe_name: str) -> dict[str, Any]:
     }
 
 
-def restart_process(install_path: str, exe_name: str) -> dict[str, Any]:
-
+def restart_process(
+    install_path: str,
+    exe_name: str,
+    *,
+    background: bool = True,
+) -> dict[str, Any]:
     stopped = stop_process(install_path, exe_name, timeout_sec=12.0)
     st_mid = process_status(install_path, exe_name, refresh=True)
     if st_mid.get("running"):
         stopped2 = stop_process(install_path, exe_name, timeout_sec=8.0)
         stopped = {"first": stopped, "second": stopped2}
     time.sleep(1.0)
-    started = start_process(install_path, exe_name)
+    started = start_process(install_path, exe_name, background=background)
     dedupe = _dedupe_processes(install_path, exe_name)
+    # Twin-kill can leave the survivor raised; demote again after dedupe.
+    demote = demote_process_windows(install_path, exe_name, minimized=True) if background else None
     return {
         "ok": bool(started.get("ok")),
         "action": "restart",
+        "background": bool(background),
         "stop": stopped,
         "start": started,
         "dedupe": dedupe,
+        "demote": demote,
     }
 
 
@@ -242,9 +431,11 @@ def run_component_action(
     if act == "status":
         return {"ok": True, "action": "status", **process_status(install_path, exe_name, refresh=True)}
     if act == "start":
-        return start_process(install_path, exe_name)
+        return start_process(install_path, exe_name, background=True)
     if act == "stop":
         return stop_process(install_path, exe_name)
     if act == "restart":
-        return restart_process(install_path, exe_name)
+        return restart_process(install_path, exe_name, background=True)
+    if act in ("demote", "background", "minimize"):
+        return demote_process_windows(install_path, exe_name, minimized=True)
     return {"ok": False, "error": "unknown_action", "action": act}

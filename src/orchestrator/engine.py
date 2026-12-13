@@ -319,7 +319,8 @@ class OrchestratorEngine:
                         }
                     )
                     continue
-                started = start_process(path, exe)
+                # Background start: SW_SHOWMINNOACTIVE + HWND demote (no focus steal).
+                started = start_process(path, exe, background=True)
                 actions.append(
                     {
                         "terminal_id": spec.id,
@@ -336,12 +337,41 @@ class OrchestratorEngine:
         self.store.mutate(_mark)
         started_n = sum(1 for a in actions if a.get("action") == "started")
         failed_n = sum(1 for a in actions if a.get("action") == "start_failed")
+        # Late HWND sweep: MT5 splash can appear after CreateProcess settle.
+        from orchestrator.processctl import demote_process_windows
+
+        demote_sweep: list[dict[str, Any]] = []
+        if started_n > 0:
+            for spec in self.terminals.values():
+                demote_sweep.append(
+                    {
+                        "terminal_id": spec.id,
+                        "component": "terminal",
+                        **demote_process_windows(spec.path, spec.terminal_exe, minimized=True),
+                    }
+                )
+                if spec.metaeditor is not None and (
+                    self.settings.auto_start_metaeditor or force
+                ):
+                    demote_sweep.append(
+                        {
+                            "terminal_id": spec.id,
+                            "component": "metaeditor",
+                            **demote_process_windows(
+                                spec.metaeditor.path or spec.path,
+                                spec.metaeditor.exe,
+                                minimized=True,
+                            ),
+                        }
+                    )
         return {
             "ok": failed_n == 0,
             "forced": force,
             "started": started_n,
             "failed": failed_n,
             "actions": actions,
+            "demote_sweep": demote_sweep,
+            "background_start": True,
         }
 
 

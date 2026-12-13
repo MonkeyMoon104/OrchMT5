@@ -2,6 +2,14 @@
 
 All notable changes to OrchMT5 (MCP MetaTrader Orchestrator) are documented here.
 
+## 1.6.19
+
+- Background fleet start/restart: `SW_SHOWMINNOACTIVE` + post-start HWND demote so
+  satellites do not steal focus from Cursor or other apps
+- `orchestrator_terminal_process` action `demote` (minimize without activate)
+- `ensure_fleet` late demote sweep after any package start
+- Process start uses `CREATE_NEW_PROCESS_GROUP` + STARTUPINFO show flags on Windows
+
 ## 1.6.18
 
 - Public brand: OrchMT5 / MCP MetaTrader Orchestrator

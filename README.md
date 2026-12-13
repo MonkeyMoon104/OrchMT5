@@ -7,7 +7,7 @@ OrchMT5 is an MCP service that gives multiple AI agents safe, exclusive access t
 | | |
 |---|---|
 | **Product** | OrchMT5 (MCP MetaTrader Orchestrator) |
-| **Version** | 1.6.18 |
+| **Version** | 1.6.19 |
 | **HTTP endpoint** | `http://127.0.0.1:22500/mcp` |
 | **License** | MIT |
 | **Repository** | https://github.com/MonkeyMoon104/OrchMT5 |

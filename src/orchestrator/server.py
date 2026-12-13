@@ -18,7 +18,7 @@ mcp = MCPServer(
     "orchmt5",
     version=__version__,
     instructions=(
-        "OrchMT5 (MCP MetaTrader Orchestrator) v1.6.18. "
+        "OrchMT5 (MCP MetaTrader Orchestrator) v1.6.19. "
         "Coordinates exclusive access to a MetaTrader 5 terminal fleet for multiple AI agents. "
         "Always call orchestrator_status first; if maintenance.active, wait until it clears. "
         "Reserve a session lease (session=true), hold it for the whole session, heartbeat, release once. "
@@ -489,9 +489,11 @@ def orchestrator_terminal_process(
     by: str = "",
 ) -> str:
     """
-    Status/start/stop/restart the Windows exe for a registered terminal.
+    Status/start/stop/restart/demote the Windows exe for a registered terminal.
     component: terminal | metaeditor | both
-    action: status | start | stop | restart
+    action: status | start | stop | restart | demote
+    start/restart launch minimized without activating (SW_SHOWMINNOACTIVE) so satellites
+    do not steal focus from Cursor or other apps; demote re-applies that without restart.
     stop = precise close: sets hold-down so auto-start will NOT relaunch until start/restart.
     start/restart clears hold-down. Otherwise health checks auto-start stopped fleet processes.
     """

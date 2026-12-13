@@ -16,7 +16,7 @@ from orchestrator.models import TerminalSpec
 
 
 def test_version() -> None:
-    assert __version__ == "1.6.18", __version__
+    assert __version__ == "1.6.19", __version__
 
 
 def _engine() -> OrchestratorEngine:
