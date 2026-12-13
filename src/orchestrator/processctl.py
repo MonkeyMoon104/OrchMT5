@@ -34,10 +34,26 @@ def _demote_windows_for_pid(pid: int, *, minimized: bool = True) -> dict[str, An
         return {"ok": True, "skipped": True, "touched": 0, "pid": int(pid or 0)}
 
     user32 = ctypes.windll.user32
-    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+    # Win32 BOOL is 4 bytes (c_int); c_bool is 1 byte and breaks EnumWindows ABI.
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     show_cmd = _SW_SHOWMINNOACTIVE if minimized else _SW_SHOWNOACTIVATE
     touched = {"n": 0}
     target_pid = int(pid)
+
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND,
+        wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    user32.SetWindowPos.restype = wintypes.BOOL
 
     @WNDENUMPROC
     def _enum_cb(hwnd, _lparam):  # type: ignore[misc]
@@ -123,36 +139,31 @@ def _poll_demote_after_start(
     wait_sec: float = 6.0,
     minimized: bool = True,
 ) -> dict[str, Any]:
-    """MT5 creates the main window a bit after CreateProcess; retry demote briefly."""
+    """MT5 creates splash then main HWND; keep demoting until deadline (no early exit).
+
+    v1.6.19 returned on first touched>0, so the main window appearing later could
+    still steal focus. v1.6.20 demotes ``started_pid`` for the whole settle window
+    without re-scanning the full process table each tick.
+    """
+    del install_path, exe_name  # reserved for callers / future path checks
     deadline = time.time() + max(0.5, float(wait_sec))
-    last: dict[str, Any] = {"ok": True, "touched": 0, "pid": int(started_pid or 0)}
+    pid = int(started_pid or 0)
+    last: dict[str, Any] = {"ok": True, "touched": 0, "pid": pid}
     attempts = 0
+    max_touched = 0
     while time.time() < deadline:
         attempts += 1
-        st = process_status(install_path, exe_name, refresh=True)
-        pids = [int(p.get("pid") or 0) for p in (st.get("processes") or []) if int(p.get("pid") or 0) > 0]
-        if not pids and started_pid > 0:
-            pids = [int(started_pid)]
-        touched = 0
-        for pid in pids:
+        if pid > 0:
             last = _demote_windows_for_pid(pid, minimized=minimized)
-            touched += int(last.get("touched") or 0)
-        if touched > 0:
-            return {
-                "ok": True,
-                "touched": touched,
-                "attempts": attempts,
-                "pids": pids,
-                "last": last,
-            }
-        time.sleep(0.35)
+            max_touched = max(max_touched, int(last.get("touched") or 0))
+        time.sleep(0.45)
     return {
         "ok": True,
-        "touched": 0,
+        "touched": max_touched,
         "attempts": attempts,
-        "pids": [int(started_pid)] if started_pid else [],
+        "pids": [pid] if pid else [],
         "last": last,
-        "note": "no_hwnd_yet",
+        "note": "settled" if max_touched else "no_hwnd_yet",
     }
 
 
@@ -186,42 +197,113 @@ def resolve_exe(install_path: str, exe_name: str) -> Path:
     return direct
 
 
+def _query_image_path(pid: int) -> str:
+    """Resolve full executable path for a PID (Windows)."""
+    if pid <= 0:
+        return ""
+    kernel32 = ctypes.windll.kernel32
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(32768)
+        size = wintypes.DWORD(len(buf))
+        # QueryFullProcessImageNameW
+        if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return buf.value or ""
+    except Exception:
+        return ""
+    finally:
+        kernel32.CloseHandle(handle)
+    return ""
+
+
+def _all_processes_fast_win() -> list[dict[str, Any]]:
+    """EnumProcesses + QueryFullProcessImageNameW (avoids slow Win32_Process WMI)."""
+    psapi = ctypes.windll.psapi
+    arr_len = 4096
+    while True:
+        arr = (wintypes.DWORD * arr_len)()
+        bytes_needed = wintypes.DWORD(0)
+        if not psapi.EnumProcesses(ctypes.byref(arr), ctypes.sizeof(arr), ctypes.byref(bytes_needed)):
+            raise OSError("EnumProcesses failed")
+        count = int(bytes_needed.value) // ctypes.sizeof(wintypes.DWORD)
+        if count < arr_len:
+            pids = list(arr)[:count]
+            break
+        arr_len *= 2
+
+    rows: list[dict[str, Any]] = []
+    for pid in pids:
+        if int(pid) <= 0:
+            continue
+        ep = _query_image_path(int(pid))
+        if not ep:
+            continue
+        name = Path(ep).name
+        rows.append(
+            {
+                "pid": int(pid),
+                "name": name,
+                "exe": ep,
+                "exe_norm": _norm(ep),
+            }
+        )
+    return rows
+
+
+def _all_processes_wmi_fallback() -> list[dict[str, Any]]:
+    """Legacy PowerShell CIM scan (slow; used only if EnumProcesses fails)."""
+    cmd = [
+        "powershell",
+        "-NoProfile",
+        "-Command",
+        "Get-CimInstance Win32_Process | "
+        "Where-Object { $_.ExecutablePath } | "
+        "Select-Object ProcessId,Name,ExecutablePath | ConvertTo-Json -Compress",
+    ]
+    out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=25)
+    data = json.loads(out or "[]")
+    if isinstance(data, dict):
+        data = [data]
+    rows: list[dict[str, Any]] = []
+    for row in data or []:
+        ep = row.get("ExecutablePath") or ""
+        if not ep:
+            continue
+        rows.append(
+            {
+                "pid": int(row.get("ProcessId") or 0),
+                "name": row.get("Name") or "",
+                "exe": ep,
+                "exe_norm": _norm(ep),
+            }
+        )
+    return rows
+
+
 def _all_processes(force: bool = False) -> list[dict[str, Any]]:
     now = time.time()
-    if not force and _PROC_CACHE["rows"] and (now - float(_PROC_CACHE["at"])) < _PROC_CACHE_TTL:
-        return list(_PROC_CACHE["rows"])
+    cached = list(_PROC_CACHE["rows"] or [])
+    cache_ok = bool(cached) and not any(r.get("error") for r in cached if isinstance(r, dict))
+    if not force and cache_ok and (now - float(_PROC_CACHE["at"])) < _PROC_CACHE_TTL:
+        return list(cached)
     rows: list[dict[str, Any]] = []
     if os.name != "nt":
         _PROC_CACHE["at"] = now
         _PROC_CACHE["rows"] = rows
         return rows
     try:
-        cmd = [
-            "powershell",
-            "-NoProfile",
-            "-Command",
-            "Get-CimInstance Win32_Process | "
-            "Where-Object { $_.ExecutablePath } | "
-            "Select-Object ProcessId,Name,ExecutablePath | ConvertTo-Json -Compress",
-        ]
-        out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=25)
-        data = json.loads(out or "[]")
-        if isinstance(data, dict):
-            data = [data]
-        for row in data or []:
-            ep = row.get("ExecutablePath") or ""
-            if not ep:
-                continue
-            rows.append(
-                {
-                    "pid": int(row.get("ProcessId") or 0),
-                    "name": row.get("Name") or "",
-                    "exe": ep,
-                    "exe_norm": _norm(ep),
-                }
-            )
-    except Exception as exc:
-        rows = [{"error": f"{type(exc).__name__}: {exc}", "pid": 0}]
+        rows = _all_processes_fast_win()
+    except Exception:
+        try:
+            rows = _all_processes_wmi_fallback()
+        except Exception as exc:
+            # Never cache a failed scan as "nothing running" — that spawns twin MT5.
+            if cache_ok:
+                return list(cached)
+            return [{"error": f"{type(exc).__name__}: {exc}", "pid": 0}]
     _PROC_CACHE["at"] = now
     _PROC_CACHE["rows"] = rows
     return list(rows)
@@ -231,6 +313,8 @@ def list_matching_processes(exe_path: Path, *, refresh: bool = False) -> list[di
     target = _norm(exe_path)
     rows = []
     for row in _all_processes(force=refresh):
+        if row.get("error"):
+            continue
         if not row.get("pid"):
             continue
         if row.get("exe_norm") == target:
@@ -240,7 +324,18 @@ def list_matching_processes(exe_path: Path, *, refresh: bool = False) -> list[di
 
 def process_status(install_path: str, exe_name: str, *, refresh: bool = False) -> dict[str, Any]:
     exe = resolve_exe(install_path, exe_name)
-    running = list_matching_processes(exe, refresh=refresh) if exe.exists() else []
+    all_rows = _all_processes(force=refresh) if exe.exists() else []
+    scan_error = next((str(r.get("error")) for r in all_rows if r.get("error")), None)
+    running = []
+    if not scan_error and exe.exists():
+        target = _norm(exe)
+        for row in all_rows:
+            if not row.get("pid"):
+                continue
+            if row.get("exe_norm") == target:
+                running.append(
+                    {"pid": row["pid"], "name": row.get("name") or "", "exe": row.get("exe") or ""}
+                )
     return {
         "install_path": install_path,
         "exe_name": exe_name,
@@ -248,6 +343,8 @@ def process_status(install_path: str, exe_name: str, *, refresh: bool = False) -
         "exe_exists": exe.exists(),
         "running": bool(running),
         "processes": running,
+        "scan_ok": scan_error is None,
+        "scan_error": scan_error,
     }
 
 
@@ -311,12 +408,18 @@ def start_process(
     st = process_status(install_path, exe_name, refresh=True)
     if not st["exe_exists"]:
         return {"ok": False, "error": "exe_not_found", **st}
+    if st.get("scan_error"):
+        return {"ok": False, "error": "process_scan_failed", "action": "start", **st}
     if st["running"]:
+        demote = (
+            demote_process_windows(install_path, exe_name, minimized=True) if background else None
+        )
         return {
             "ok": True,
             "action": "start",
             "already_running": True,
             "background": bool(background),
+            "demote": demote,
             **st,
         }
     exe = Path(st["exe_path"])

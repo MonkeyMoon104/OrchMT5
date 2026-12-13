@@ -1,4 +1,4 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 $port = if ($env:ORCH_HTTP_PORT) { [int]$env:ORCH_HTTP_PORT } else { 22500 }
 $env:PYTHONPATH = Join-Path $Root "src"
@@ -20,30 +20,37 @@ function Get-ListenerPids([int]$listenPort) {
     return @($conns | Select-Object -ExpandProperty OwningProcess -Unique)
 }
 
+function Test-IsOurs([int]$procId) {
+    try {
+        $p = Get-CimInstance Win32_Process -Filter "ProcessId=$procId" -ErrorAction Stop
+        $cmd = [string]$p.CommandLine
+        $exe = [string]$p.ExecutablePath
+        return (($exe -and ($exe -ieq $pyFull)) -or ($cmd -and $cmd.ToLower().Contains($Root.ToLower()) -and $cmd.ToLower().Contains("orchestrator")))
+    } catch {
+        return $false
+    }
+}
+
 # Idempotent only when the listener is THIS venv interpreter (avoids stale system-python ghosts).
 $pids = Get-ListenerPids $port
 if ($pids.Count -gt 0) {
-    $keep = $true
     foreach ($procId in $pids) {
-        try {
-            $p = Get-CimInstance Win32_Process -Filter "ProcessId=$procId" -ErrorAction Stop
-            $cmd = [string]$p.CommandLine
-            $exe = [string]$p.ExecutablePath
-            $isOurs = ($exe -and ($exe -ieq $pyFull)) -or ($cmd -and $cmd.ToLower().Contains($Root.ToLower()) -and $cmd.ToLower().Contains("orchestrator"))
-            if (-not $isOurs) {
-                Write-Host "Reclaiming :$port from foreign PID $procId ($exe)"
-                Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
-                $keep = $false
-            }
-        } catch {
-            $keep = $false
+        if (-not (Test-IsOurs $procId)) {
+            Write-Host "Reclaiming :$port from foreign PID $procId"
+            Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
         }
     }
-    Start-Sleep -Milliseconds 400
+    Start-Sleep -Milliseconds 500
     $pids = Get-ListenerPids $port
-    if ($keep -and $pids.Count -gt 0) {
-        Write-Host "orchmt5 already running on http://127.0.0.1:$port/mcp (PID $($pids -join ', '))"
+    $ours = @($pids | Where-Object { Test-IsOurs $_ })
+    if ($ours.Count -gt 0) {
+        Write-Host "orchmt5 already running on http://127.0.0.1:$port/mcp (PID $($ours -join ', '))"
         exit 0
+    }
+    # Still occupied by unknown/foreign listeners — do not start a twin.
+    if ($pids.Count -gt 0) {
+        Write-Error "Port $port still held by PID(s) $($pids -join ', ') after reclaim; refuse twin start."
+        exit 1
     }
 }
 

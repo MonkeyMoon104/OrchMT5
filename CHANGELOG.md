@@ -2,6 +2,21 @@
 
 All notable changes to OrchMT5 (MCP MetaTrader Orchestrator) are documented here.
 
+## 1.6.20
+
+- Fix MCP bridge masking nested `{"ok":false}` as success
+- Fix sticky `reserve` renew wiping `extend_session` TTL (use `_touch_lease`)
+- Fix sticky renew pinning official for backtest; fall through to satellite
+- Fix `list_terminals` expire side-effects on snapshot copies
+- Fix `ensure_fleet(force=true)` blocked by hold-downs; demote only started PIDs
+- Fix `report_is_usable` accepting empty run_id when expect_run_id is set
+- Fix missing-symbol contamination gap; reject sentinel `run_id` remembers
+- Fix `tester_await` `ok=true` on unusable reports; ambiguous multi-lease require `terminal_id`
+- Fix `release_all`/`release_fleet` always reporting ok; quarantine corrupt state.json
+- Faster process scan via EnumProcesses (no twin starts on WMI failure)
+- Demote poll settles full window (splash then main HWND); Win32 BOOL ABI fix
+- `start_http.ps1` refuses twin start when port still held after reclaim
+
 ## 1.6.19
 
 - Background fleet start/restart: `SW_SHOWMINNOACTIVE` + post-start HWND demote so

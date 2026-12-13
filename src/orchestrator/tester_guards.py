@@ -165,6 +165,8 @@ def suite_day_looks_contaminated(
     if sym in {"EURUSD"}:
         return "symbol_eurusd_fallback"
     exp = normalize_symbol(expected_symbol)
+    if exp and not sym:
+        return "symbol_missing"
     if exp and sym and exp != sym:
         return f"symbol_mismatch_expected_{exp}_got_{sym}"
     try:
@@ -194,7 +196,12 @@ def report_is_usable(rep: Any, *, expect_run_id: str = "") -> bool:
     if metrics.get("profit") is None and metrics.get("trades") is None:
         if dug.get("initial_deposit") is None and dug.get("generated_ticks") is None:
             return False
-    rid = str(metrics.get("report_run_id") or dug.get("run_id") or "")
-    if expect_run_id and rid and rid not in ("0", "None", "null") and rid != str(expect_run_id):
-        return False
+    rid = str(metrics.get("report_run_id") or dug.get("run_id") or "").strip()
+    if expect_run_id:
+        # Empty / sentinel run_id must NOT pass when we expect a specific start
+        # (sticky previous-day reports without run_id used to look "usable").
+        if not rid or rid in ("0", "None", "null"):
+            return False
+        if rid != str(expect_run_id).strip():
+            return False
     return True

@@ -29,12 +29,13 @@ from orchestrator.models import (
 )
 from orchestrator.notify import DiscordNotifier
 from orchestrator.registry import probe_all, probe_http
-from orchestrator.routing import normalize_work_kind, pick_candidates
+from orchestrator.routing import is_official, normalize_work_kind, pick_candidates
 from orchestrator.store import StateStore
 
 _COMPILE_KINDS = frozenset({"compile", "compile_and_test"})
 _OPTIMIZE_KINDS = frozenset({"optimize"})
 _BACKTEST_KINDS = frozenset({"test", "backtest"})
+_TEST_KINDS = frozenset({"test", "backtest", "optimize"})
 
 
 def _now() -> float:
@@ -131,6 +132,28 @@ class OrchestratorEngine:
         lease.heartbeat_at = _now()
         floor = _now() + self._ttl_for(lease.session, lease.work_kind)
         lease.expires_at = max(float(lease.expires_at or 0.0), float(floor))
+
+    def _held_lease_fits_request(
+        self,
+        lease: Lease,
+        *,
+        work_kind: str,
+        allow_official: bool,
+        prefer_non_official: bool,
+    ) -> bool:
+        """True when renewing ``lease`` satisfies the new work_kind / routing flags."""
+        spec = self.terminals.get(lease.terminal_id)
+        if spec is None:
+            return True
+        wk = normalize_work_kind(work_kind)
+        off = is_official(spec, self.settings.official_terminal_id)
+        if wk in _COMPILE_KINDS:
+            return bool(off)
+        if wk in _TEST_KINDS or prefer_non_official:
+            if off and (prefer_non_official or not allow_official):
+                return False
+            return True
+        return True
 
     @staticmethod
     def _dig_report_payload(rep: Any) -> dict[str, Any]:
@@ -282,6 +305,19 @@ class OrchestratorEngine:
             }
 
         actions: list[dict[str, Any]] = []
+        cleared_holds: list[str] = []
+        if force:
+            # force=True must actually wake packages after explicit stop / fleet_shutdown.
+            def _clear_holds(st: OrchestratorState) -> dict[str, Any]:
+                removed = []
+                for key in list(st.hold_downs.keys()):
+                    st.hold_downs.pop(key, None)
+                    removed.append(key)
+                return {"cleared": removed}
+
+            cleared_holds = list(self.store.mutate(_clear_holds).get("cleared") or [])
+            snap = self.store.snapshot()
+
         for spec in self.terminals.values():
             for component, path, exe in (
                 ("terminal", spec.path, spec.terminal_exe),
@@ -309,6 +345,17 @@ class OrchestratorEngine:
                     )
                     continue
                 st = process_status(path, exe)
+                if st.get("scan_error"):
+                    actions.append(
+                        {
+                            "terminal_id": spec.id,
+                            "component": component,
+                            "action": "start_failed",
+                            "error": "process_scan_failed",
+                            "scan_error": st.get("scan_error"),
+                        }
+                    )
+                    continue
                 if st.get("running"):
                     actions.append(
                         {
@@ -330,40 +377,50 @@ class OrchestratorEngine:
                     }
                 )
 
-        def _mark(st: OrchestratorState) -> dict[str, Any]:
-            st.last_autostart_at = _now()
-            return {"ok": True}
-
-        self.store.mutate(_mark)
         started_n = sum(1 for a in actions if a.get("action") == "started")
         failed_n = sum(1 for a in actions if a.get("action") == "start_failed")
-        # Late HWND sweep: MT5 splash can appear after CreateProcess settle.
+        attempted = started_n + failed_n > 0 or any(
+            a.get("action") == "already_running" for a in actions
+        )
+        if attempted:
+
+            def _mark(st: OrchestratorState) -> dict[str, Any]:
+                st.last_autostart_at = _now()
+                return {"ok": True}
+
+            self.store.mutate(_mark)
+
+        # Demote ONLY packages we just started — never minimize an already-open official.
         from orchestrator.processctl import demote_process_windows
 
         demote_sweep: list[dict[str, Any]] = []
-        if started_n > 0:
-            for spec in self.terminals.values():
+        for a in actions:
+            if a.get("action") != "started":
+                continue
+            tid = str(a.get("terminal_id") or "")
+            spec = self.terminals.get(tid)
+            if spec is None:
+                continue
+            if a.get("component") == "metaeditor" and spec.metaeditor is not None:
                 demote_sweep.append(
                     {
-                        "terminal_id": spec.id,
+                        "terminal_id": tid,
+                        "component": "metaeditor",
+                        **demote_process_windows(
+                            spec.metaeditor.path or spec.path,
+                            spec.metaeditor.exe,
+                            minimized=True,
+                        ),
+                    }
+                )
+            else:
+                demote_sweep.append(
+                    {
+                        "terminal_id": tid,
                         "component": "terminal",
                         **demote_process_windows(spec.path, spec.terminal_exe, minimized=True),
                     }
                 )
-                if spec.metaeditor is not None and (
-                    self.settings.auto_start_metaeditor or force
-                ):
-                    demote_sweep.append(
-                        {
-                            "terminal_id": spec.id,
-                            "component": "metaeditor",
-                            **demote_process_windows(
-                                spec.metaeditor.path or spec.path,
-                                spec.metaeditor.exe,
-                                minimized=True,
-                            ),
-                        }
-                    )
         return {
             "ok": failed_n == 0,
             "forced": force,
@@ -371,6 +428,7 @@ class OrchestratorEngine:
             "failed": failed_n,
             "actions": actions,
             "demote_sweep": demote_sweep,
+            "cleared_holds": cleared_holds,
             "background_start": True,
         }
 
@@ -482,8 +540,10 @@ class OrchestratorEngine:
         return self.store.mutate(_mut)
 
     def list_terminals(self, role: Optional[str] = None, only_online: bool = False) -> list[dict[str, Any]]:
+        # Expire on the live store — never call _expire_locked on a snapshot copy
+        # (that fired session-end side effects without removing leases) (v1.6.20).
+        self.store.mutate(lambda st: {"expired": self._expire_locked(st)})
         snap = self.store.snapshot()
-        self._expire_locked(snap)
         rows = []
         now = _now()
         for spec in self.terminals.values():
@@ -602,7 +662,6 @@ class OrchestratorEngine:
             comps = ["terminal"]
 
         if act == "stop":
-
             hold_info = self._set_hold_downs(
                 terminal_id,
                 comps,
@@ -613,7 +672,19 @@ class OrchestratorEngine:
         elif act in ("start", "restart"):
             hold_info = self._set_hold_downs(terminal_id, comps, hold=False)
         else:
+            # status/demote: report current holds (do not imply cleared).
+            snap = self.store.snapshot()
             hold_info = []
+            for c in comps:
+                key = self._hold_key(terminal_id, c)
+                held = snap.hold_downs.get(key)
+                hold_info.append(
+                    {
+                        "key": key,
+                        "held": held is not None,
+                        "hold": held.model_dump() if held else None,
+                    }
+                )
 
         if comp in ("both", "all"):
             term = run_component_action(spec.path, spec.terminal_exe, act)
@@ -733,13 +804,23 @@ class OrchestratorEngine:
             for lease in list(st.leases.values()):
                 if lease.agent_id == agent_id and (not terminal_id or lease.terminal_id == terminal_id):
                     if allow_multi and not terminal_id:
-
+                        break
+                    # Sticky renew only when the held box still matches routing.
+                    # Holding official then reserve_await(backtest) used to "succeed"
+                    # by renewing official and never waiting for a satellite (v1.6.20).
+                    if not terminal_id and not self._held_lease_fits_request(
+                        lease,
+                        work_kind=work_kind,
+                        allow_official=allow_official,
+                        prefer_non_official=prefer_non_official,
+                    ):
+                        # Fall through to pick a routing-compatible free box (second lease).
                         break
                     lease.session = bool(session)
                     if work_kind and work_kind != "any":
                         lease.work_kind = work_kind
-                    lease.expires_at = _now() + self._ttl_for(lease.session, lease.work_kind)
-                    lease.heartbeat_at = _now()
+                    # Preserve extend_session headroom (same as heartbeat).
+                    self._touch_lease(lease)
                     if purpose:
                         lease.purpose = purpose
                     if bot_id:
@@ -1240,7 +1321,9 @@ class OrchestratorEngine:
         released: list[dict[str, Any]] = []
         for tid in tids:
             released.append(self.release_terminal(agent_id=agent_id, terminal_id=tid))
-        return {"ok": True, "count": len(released), "released": released}
+        ok = all(bool(r.get("ok")) for r in released) if released else True
+        failed = sum(1 for r in released if not r.get("ok"))
+        return {"ok": ok, "count": len(released), "failed": failed, "released": released}
 
     def release_fleet(self, agent_id: str = "operator") -> dict[str, Any]:
         """Force-release EVERY active lease (any agent). End-of-session / ghost cleanup.
@@ -1264,9 +1347,12 @@ class OrchestratorEngine:
             )
 
         reclaim = self.reclaim_stale_leases(agent_id=str(agent_id or "operator"))
+        ok = all(bool(r.get("ok")) for r in released) if released else True
+        failed = sum(1 for r in released if not r.get("ok"))
         return {
-            "ok": True,
+            "ok": ok,
             "count": len(released),
+            "failed": failed,
             "released": released,
             "holders_before": holders,
             "reclaim": reclaim,
@@ -2213,14 +2299,15 @@ class OrchestratorEngine:
             self._promote_waiters_locked(st)
         return expired_rows
 
-    def _find_lease(
+    def _find_leases(
         self,
         st: OrchestratorState,
         *,
         agent_id: str,
         terminal_id: Optional[str] = None,
         lease_id: Optional[str] = None,
-    ) -> Optional[Lease]:
+    ) -> list[Lease]:
+        out: list[Lease] = []
         for lease in st.leases.values():
             if lease.agent_id != agent_id:
                 continue
@@ -2230,8 +2317,21 @@ class OrchestratorEngine:
                 continue
             if lease.expires_at <= _now():
                 continue
-            return lease
-        return None
+            out.append(lease)
+        return out
+
+    def _find_lease(
+        self,
+        st: OrchestratorState,
+        *,
+        agent_id: str,
+        terminal_id: Optional[str] = None,
+        lease_id: Optional[str] = None,
+    ) -> Optional[Lease]:
+        matches = self._find_leases(
+            st, agent_id=agent_id, terminal_id=terminal_id, lease_id=lease_id
+        )
+        return matches[0] if matches else None
 
     def _agent_holds_job_terminal(self, st: OrchestratorState, agent_id: str, job: Job) -> bool:
         if not job.terminal_id:
@@ -2535,11 +2635,19 @@ class OrchestratorEngine:
     ) -> tuple[Optional[Lease], Optional[dict[str, Any]]]:
         def _find(st: OrchestratorState) -> dict[str, Any]:
             self._expire_locked(st)
-            lease = self._find_lease(st, agent_id=agent_id, terminal_id=terminal_id, lease_id=lease_id)
-            if lease is None:
+            matches = self._find_leases(
+                st, agent_id=agent_id, terminal_id=terminal_id, lease_id=lease_id
+            )
+            if not matches:
                 return {"ok": False, "error": "lease_not_found"}
-
-
+            if len(matches) > 1 and not terminal_id and not lease_id:
+                return {
+                    "ok": False,
+                    "error": "ambiguous_lease",
+                    "terminals": [m.terminal_id for m in matches],
+                    "hint": "Pass terminal_id (or lease_id) when holding multiple fanout leases.",
+                }
+            lease = matches[0]
             self._touch_lease(lease)
             return {"ok": True, "lease": lease.model_dump()}
 
@@ -2602,10 +2710,11 @@ class OrchestratorEngine:
         )
 
         if endpoint == "terminal" and tool.strip() == "tester_run_backtest" and res.get("ok"):
-            rid = str(res.get("run_id") or "")
+            rid = str(res.get("run_id") or "").strip()
             if not rid and isinstance(res.get("data"), dict):
-                rid = str(res["data"].get("run_id") or "")
-            if rid:
+                rid = str(res["data"].get("run_id") or "").strip()
+            # Reject sentinel run_ids (same filter as suite start) — "0"/"None" poisoned busy guard.
+            if rid and rid not in {"0", "None", "null"}:
                 args = arguments or {}
                 self._remember_tester_start(
                     terminal_id=lease.terminal_id,
@@ -3000,8 +3109,12 @@ class OrchestratorEngine:
                                         )
                                         break
                     profit = metrics.get("profit")
+                    report_usable = (not fetch_report) or (
+                        report is not None
+                        and self._report_is_usable(report, expect_run_id=run_id)
+                    )
                     out = {
-                        "ok": True,
+                        "ok": bool(report_usable),
                         "finished": True,
                         "continue_await": False,
                         "pushed": True,
@@ -3017,6 +3130,7 @@ class OrchestratorEngine:
                         "slice_sec": timeout,
                         "progress_description": progress,
                         "report": report if fetch_report else None,
+                        "error": None if report_usable else "report_unusable",
                         "report_cached": bool(
                             fetch_report
                             and report is not None

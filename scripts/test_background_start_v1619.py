@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""v1.6.19: verify satellite start/restart does not steal foreground focus."""
+"""v1.6.20: verify satellite start/restart does not steal foreground focus."""
 from __future__ import annotations
 
 import json
@@ -32,7 +32,7 @@ def _pick_satellite(settings):
 
 
 def main() -> int:
-    assert __version__ == "1.6.19", __version__
+    assert __version__ == "1.6.20", __version__
     settings = load_settings()
     sat = _pick_satellite(settings)
     path = sat.path

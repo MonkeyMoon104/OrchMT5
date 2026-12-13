@@ -38,7 +38,7 @@ def probe_http(url: str, token: str = "", timeout_sec: float = 3.0, client_name:
                 "id": 1,
                 "method": "initialize",
                 "params": {
-                    "protocolVersion": "2024-11-05",
+                    "protocolVersion": "2025-06-18",
                     "capabilities": {},
                     "clientInfo": {"name": client_name, "version": __version__},
                 },

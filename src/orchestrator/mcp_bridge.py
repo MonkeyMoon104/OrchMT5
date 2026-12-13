@@ -147,7 +147,19 @@ def _parse_tool_result(result: dict[str, Any]) -> dict[str, Any]:
 
     data = out.get("data")
     if isinstance(data, dict):
+        # Flatten body fields, but never let the isError-only heuristic mask a
+        # nested {"ok": false} from the terminal tool payload (v1.6.20).
+        body_ok = data["ok"] if "ok" in data else None
+        body_err = data.get("is_error")
+        if body_err is None and "isError" in data:
+            body_err = data.get("isError")
         out.update({k: v for k, v in data.items() if k not in out})
+        if body_ok is not None:
+            out["ok"] = bool(body_ok) and not bool(result.get("isError"))
+        if body_err is not None:
+            out["is_error"] = bool(body_err) or bool(result.get("isError"))
+            if out["is_error"]:
+                out["ok"] = False
     return out
 
 

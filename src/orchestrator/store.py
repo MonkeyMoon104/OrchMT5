@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 from pathlib import Path
 
 from orchestrator.models import OrchestratorState
+
+log = logging.getLogger("orchmt5.store")
 
 
 class StateStore:
@@ -23,7 +26,19 @@ class StateStore:
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             return OrchestratorState.model_validate(data)
-        except Exception:
+        except Exception as exc:
+            # Quarantine corrupt/incompatible state instead of silently wiping
+            # leases/hold_downs in place (v1.6.20).
+            bak = self.path.with_name(f"{self.path.name}.bak-{int(time.time())}")
+            try:
+                self.path.replace(bak)
+                log.error("State file unreadable (%s); quarantined to %s", exc, bak)
+            except Exception as move_exc:
+                log.error(
+                    "State file unreadable (%s); quarantine failed (%s) — starting empty",
+                    exc,
+                    move_exc,
+                )
             st = OrchestratorState(started_at=time.time())
             self._write(st)
             return st
