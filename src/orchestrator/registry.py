@@ -45,7 +45,16 @@ def probe_http(url: str, token: str = "", timeout_sec: float = 3.0, client_name:
             }
             r = client.post(url, json=payload)
             latency = (time.perf_counter() - started) * 1000.0
-            online = r.status_code < 500
+            # v1.6.22: honest health — 4xx / JSON-RPC error are offline.
+            if r.status_code >= 400:
+                return False, round(latency, 1), f"http_{r.status_code}"
+            try:
+                data = r.json()
+            except Exception:
+                return False, round(latency, 1), f"http_{r.status_code}_non_json"
+            if isinstance(data, dict) and data.get("error"):
+                return False, round(latency, 1), "rpc_error"
+            online = isinstance(data, dict) and ("result" in data or "id" in data)
             return online, round(latency, 1), f"http_{r.status_code}"
     except Exception as exc:
         return False, None, f"{type(exc).__name__}: {exc}"

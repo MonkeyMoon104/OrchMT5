@@ -1,6 +1,6 @@
 [project]
 name = "orchmt5"
-version = "1.6.20"
+version = "1.7.1"
 description = "OrchMT5 - MCP MetaTrader Orchestrator for multi-AI MetaTrader 5 fleets"
 requires-python = ">=3.11"
 dependencies = [
@@ -9,11 +9,28 @@ dependencies = [
   "pyyaml>=6.0",
   "pydantic>=2.9.0",
   "python-dotenv>=1.0.0",
+  "tenacity>=8.2.0",
+  "portalocker>=3.0.0",
+  "orjson>=3.10.0",
+  "structlog>=24.1.0",
+  "prometheus_client>=0.20.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+  "pytest-cov>=5.0",
 ]
 
 [project.scripts]
 orchmt5 = "orchestrator.server:main"
 trading-orchestrator = "orchestrator.server:main"
+orchmt5-doctor = "orchestrator.doctor:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"

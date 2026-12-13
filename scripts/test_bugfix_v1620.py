@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""v1.6.20: verify critical bugfixes without needing a live MT5 fleet."""
+"""v1.7.0: verify critical bugfixes without needing a live MT5 fleet."""
 from __future__ import annotations
 
 import sys
@@ -19,7 +19,7 @@ from orchestrator.processctl import foreground_info, _all_processes
 
 
 def test_version() -> None:
-    assert __version__ == "1.6.20", __version__
+    assert __version__ == "1.7.0", __version__
 
 
 def test_mcp_ok_false_not_masked() -> None:
@@ -133,3 +133,6 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+

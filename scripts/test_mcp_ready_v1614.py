@@ -16,7 +16,7 @@ from orchestrator.models import TerminalSpec
 
 
 def test_version() -> None:
-    assert __version__ == "1.6.20", __version__
+    assert __version__ == "1.7.0", __version__
 
 
 def _engine() -> OrchestratorEngine:
@@ -85,3 +85,6 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+

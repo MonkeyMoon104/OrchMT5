@@ -18,7 +18,7 @@ mcp = MCPServer(
     "orchmt5",
     version=__version__,
     instructions=(
-        "OrchMT5 (MCP MetaTrader Orchestrator) v1.6.20. "
+        "OrchMT5 (MCP MetaTrader Orchestrator) v1.7.1. "
         "Coordinates exclusive access to a MetaTrader 5 terminal fleet for multiple AI agents. "
         "Always call orchestrator_status first; if maintenance.active, wait until it clears. "
         "Reserve a session lease (session=true), hold it for the whole session, heartbeat, release once. "
@@ -759,19 +759,131 @@ def orchestrator_compile_file(
     )
 
 
+@mcp.tool()
+def orchestrator_metrics() -> str:
+    """Prometheus-oriented snapshot: circuit breakers + counters availability."""
+    from orchestrator.metrics import metrics_snapshot
+
+    return _j(metrics_snapshot())
+
+
+@mcp.tool()
+def orchestrator_doctor() -> str:
+    """Config/path/probe/process sanity check (no lease required)."""
+    from orchestrator.doctor import run_doctor
+
+    return _j(run_doctor())
+
+
+def _start_ops_http(host: str, mcp_port: int) -> None:
+    """Companion /healthz + /metrics on mcp_port+1 (Wave D)."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    ops_port = int(os.getenv("ORCH_OPS_PORT", str(mcp_port + 1)))
+    expected = os.getenv("ORCH_HTTP_TOKEN", "").strip()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
+            return None
+
+        def _auth_ok(self) -> bool:
+            if not expected:
+                return True
+            auth = self.headers.get("Authorization") or ""
+            return auth == f"Bearer {expected}" or self.headers.get("X-Orch-Token") == expected
+
+        def do_GET(self) -> None:  # noqa: N802
+            if not self._auth_ok():
+                self.send_response(401)
+                self.end_headers()
+                self.wfile.write(b"unauthorized")
+                return
+            if self.path.startswith("/healthz"):
+                body = b'{"ok":true,"service":"orchmt5"}\n'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path.startswith("/metrics"):
+                from orchestrator.metrics import metrics_payload
+
+                payload, ctype = metrics_payload()
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    def _run() -> None:
+        try:
+            HTTPServer((host, ops_port), Handler).serve_forever()
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, name="orch-ops-http", daemon=True).start()
+
+
+def _acquire_http_pid_lock(host: str, port: int):
+    """Cross-process singleton for streamable-http (portalocker)."""
+    from orchestrator.paths import DATA_DIR
+
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    lock_path = DATA_DIR / f"orchmt5.http.{host}.{port}.lock"
+    try:
+        import portalocker
+
+        fh = open(lock_path, "a+", encoding="utf-8")
+        portalocker.lock(fh, portalocker.LOCK_EX | portalocker.LOCK_NB)
+        fh.seek(0)
+        fh.truncate()
+        fh.write(f"pid={os.getpid()}\n")
+        fh.flush()
+        return fh
+    except Exception as exc:
+        raise SystemExit(
+            f"orchmt5 HTTP already running or lock failed ({lock_path}): {exc}"
+        ) from exc
+
+
 def main() -> None:
+    from orchestrator.logging_setup import configure_logging
+    from orchestrator.paths import DATA_DIR
+
+    configure_logging(DATA_DIR / "logs")
     _ = _boot
     transport = os.getenv("ORCH_TRANSPORT", "stdio").strip().lower()
     if transport in ("streamable-http", "http"):
         host = os.getenv("ORCH_HTTP_HOST", "127.0.0.1").strip() or "127.0.0.1"
         port = int(os.getenv("ORCH_HTTP_PORT", "22500"))
         path = os.getenv("ORCH_HTTP_PATH", "/mcp").strip() or "/mcp"
-        mcp.run(transport="streamable-http", host=host, port=port, streamable_http_path=path)
+        _pid_lock = _acquire_http_pid_lock(host, port)
+        _start_ops_http(host, port)
+        try:
+            mcp.run(transport="streamable-http", host=host, port=port, streamable_http_path=path)
+        finally:
+            try:
+                _pid_lock.close()
+            except Exception:
+                pass
         return
     if transport == "sse":
         host = os.getenv("ORCH_HTTP_HOST", "127.0.0.1").strip() or "127.0.0.1"
         port = int(os.getenv("ORCH_HTTP_PORT", "22500"))
-        mcp.run(transport="sse", host=host, port=port)
+        _pid_lock = _acquire_http_pid_lock(host, port)
+        _start_ops_http(host, port)
+        try:
+            mcp.run(transport="sse", host=host, port=port)
+        finally:
+            try:
+                _pid_lock.close()
+            except Exception:
+                pass
         return
     mcp.run(transport="stdio")
 

@@ -8,6 +8,8 @@ import urllib.error
 import urllib.request
 from typing import Any, Optional
 
+from orchestrator import __version__ as ORCH_VERSION
+
 log = logging.getLogger("orchestrator.discord")
 
 COLOR_GREEN = 0x57F287
@@ -281,18 +283,35 @@ class DiscordNotifier:
             return True
 
     def _post(self, payload: dict[str, Any]) -> None:
-        try:
-            data = json.dumps(payload).encode("utf-8")
-            req = urllib.request.Request(
-                self.webhook_url,
-                data=data,
-                headers={"Content-Type": "application/json", "User-Agent": "TradingOrchestrator/1.2"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                if resp.status >= 300:
-                    log.warning("Discord webhook HTTP %s", resp.status)
-        except urllib.error.HTTPError as exc:
-            log.warning("Discord webhook HTTPError %s: %s", exc.code, exc.reason)
-        except Exception as exc:
-            log.warning("Discord webhook failed: %s", exc)
+        data = json.dumps(payload).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": f"OrchMT5/{ORCH_VERSION}",
+        }
+        attempts = 3
+        for attempt in range(1, attempts + 1):
+            try:
+                req = urllib.request.Request(
+                    self.webhook_url,
+                    data=data,
+                    headers=headers,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    if resp.status >= 300:
+                        log.warning("Discord webhook HTTP %s", resp.status)
+                    return
+            except urllib.error.HTTPError as exc:
+                if exc.code == 429 and attempt < attempts:
+                    retry_after = 1.0
+                    try:
+                        retry_after = float(exc.headers.get("Retry-After") or "1")
+                    except (TypeError, ValueError):
+                        retry_after = 1.0
+                    time.sleep(min(max(0.2, retry_after), 5.0))
+                    continue
+                log.warning("Discord webhook HTTPError %s: %s", exc.code, exc.reason)
+                return
+            except Exception as exc:
+                log.warning("Discord webhook failed: %s", exc)
+                return

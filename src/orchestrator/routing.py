@@ -2,10 +2,28 @@ from __future__ import annotations
 
 from typing import Optional
 
+from orchestrator.circuit import FLEET_CIRCUIT
 from orchestrator.models import OrchestratorState, TerminalSpec
 
-_COMPILE_KINDS = frozenset({"compile", "compile_and_test"})
-_TEST_KINDS = frozenset({"test", "backtest", "optimize"})
+COMPILE_KINDS = frozenset({"compile", "compile_and_test"})
+TEST_KINDS = frozenset({"test", "backtest", "optimize"})
+OPTIMIZE_KINDS = frozenset({"optimize"})
+BACKTEST_KINDS = frozenset({"test", "backtest"})
+# Back-compat aliases used inside this module / older imports.
+_COMPILE_KINDS = COMPILE_KINDS
+_TEST_KINDS = TEST_KINDS
+_OPTIMIZE_KINDS = OPTIMIZE_KINDS
+_BACKTEST_KINDS = BACKTEST_KINDS
+
+
+def work_kind_sets() -> dict[str, frozenset[str]]:
+    """Single source of truth for work_kind policy sets (v1.7.0)."""
+    return {
+        "compile": COMPILE_KINDS,
+        "test": TEST_KINDS,
+        "backtest": BACKTEST_KINDS,
+        "optimize": OPTIMIZE_KINDS,
+    }
 
 
 def normalize_work_kind(value: str) -> str:
@@ -55,6 +73,8 @@ def pick_candidates(
         if s.id in st.leases and st.leases[s.id].expires_at > now:
             continue
         if respect_cooldown and st.cooldowns.get(s.id, 0.0) > now:
+            continue
+        if FLEET_CIRCUIT.is_open(s.id):
             continue
         if require_online:
             h = st.health.get(s.id)

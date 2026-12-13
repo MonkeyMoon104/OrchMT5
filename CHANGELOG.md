@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.7.1
+
+- Platform: structlog JSON logs, prometheus `/metrics` ops port + `orchestrator_metrics`
+- `ORCH_HTTP_TOKEN` on ops companion; `ORCH_STRICT_SECRETS`; PidFileLock for HTTP singleton
+- Suite day checkpoints + `aborted_on_restart` on boot; `orchestrator_doctor` / `python -m orchestrator.doctor`
+- Discord UA `OrchMT5/<ver>` + 429 Retry-After; pytest CI offline
+
+## 1.7.0
+
+- SOLID service facades: Lease/Process/Tester/Suite/Ops under orchestrator.services
+- Unified work_kind sets in routing.py (single source of truth)
+
+## 1.6.22
+
+- McpGateway pooled httpx + SSE parse + tenacity retry
+- Parallel ensure_fleet; one-probe tester_await; honest health; in-house circuit
+- portalocker + orjson + fsync state store
+
+## 1.6.21
+
+- Fanout-safe session_end (wake only when zero leases remain or scoped terminal)
+- Refuse silent dual-hold on routing mismatch (require allow_multi)
+- Suite mutex per agent+terminal; stall/dead cancel suite + tester_stop
+- Cancel token in _await_until_done; claim_job ownership; ambiguous lease on HB/release/extend
+- Heartbeat allowed during maintenance; suite_ok vs ok envelope; fleet_shutdown ok aggregation
+- Stall map lock; FIFO promote while holding official for test kinds
 All notable changes to OrchMT5 (MCP MetaTrader Orchestrator) are documented here.
 
 ## 1.6.20
@@ -89,3 +115,6 @@ All notable changes to OrchMT5 (MCP MetaTrader Orchestrator) are documented here
 ## Earlier
 
 Session leases, FIFO, dialogue board, maintenance mode, Discord embeds, `ready_pack`, fanout, and MCP-safe await slices landed in the 1.6.x line before the entries above.
+
+
+

@@ -13,7 +13,7 @@ from orchestrator.engine import OrchestratorEngine
 
 
 def test_version() -> None:
-    assert __version__ == "1.6.20", __version__
+    assert __version__ == "1.7.0", __version__
 
 
 def test_dig_nested_report_profit() -> None:
@@ -49,3 +49,6 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+

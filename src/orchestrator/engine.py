@@ -15,7 +15,7 @@ from typing import Any, Optional
 from orchestrator import __version__
 from orchestrator import tester_guards
 from orchestrator.config import Settings
-from orchestrator.mcp_bridge import call_terminal_tool
+from orchestrator.mcp_gateway import call_terminal_tool
 from orchestrator.models import (
     DialogueMessage,
     HoldDownInfo,
@@ -29,13 +29,16 @@ from orchestrator.models import (
 )
 from orchestrator.notify import DiscordNotifier
 from orchestrator.registry import probe_all, probe_http
-from orchestrator.routing import is_official, normalize_work_kind, pick_candidates
+from orchestrator.routing import (
+    BACKTEST_KINDS as _BACKTEST_KINDS,
+    COMPILE_KINDS as _COMPILE_KINDS,
+    OPTIMIZE_KINDS as _OPTIMIZE_KINDS,
+    TEST_KINDS as _TEST_KINDS,
+    is_official,
+    normalize_work_kind,
+    pick_candidates,
+)
 from orchestrator.store import StateStore
-
-_COMPILE_KINDS = frozenset({"compile", "compile_and_test"})
-_OPTIMIZE_KINDS = frozenset({"optimize"})
-_BACKTEST_KINDS = frozenset({"test", "backtest"})
-_TEST_KINDS = frozenset({"test", "backtest", "optimize"})
 
 
 def _now() -> float:
@@ -100,6 +103,7 @@ class OrchestratorEngine:
 
         self._tester_progress_state: dict[str, dict[str, Any]] = {}
         self._suite_progress_state: dict[str, dict[str, Any]] = {}
+        self._progress_stall_lock = threading.Lock()
 
         def _boot(st: OrchestratorState) -> None:
             if not st.started_at:
@@ -108,8 +112,44 @@ class OrchestratorEngine:
                 st.maintenance = MaintenanceInfo()
 
         self.store.mutate(_boot)
+        # SOLID facades (v1.7.0) — same MCP API; services delegate into this engine.
+        from orchestrator.services import (
+            LeaseService,
+            OpsService,
+            ProcessService,
+            SuiteRunner,
+            TesterService,
+        )
+
+        self.leases = LeaseService(self)
+        self.processes = ProcessService(self)
+        self.tester = TesterService(self)
+        self.suites = SuiteRunner(self)
+        self.ops = OpsService(self)
+        try:
+            from orchestrator.suite_checkpoint import abort_incomplete_on_boot
+
+            for crow in abort_incomplete_on_boot():
+                sid = str(crow.get("suite_id") or "")
+                if not sid:
+                    continue
+                with self._suite_lock:
+                    self._suites[sid] = crow
+                    aid = str(crow.get("agent_id") or "")
+                    if aid:
+                        self._suite_by_agent[aid] = sid
+        except Exception:
+            pass
         online = sum(1 for h in self.store.snapshot().health.values() if h.online)
         self.notify.orchestrator_started(len(self.terminals), online)
+
+    def _checkpoint_suite(self, row: dict[str, Any]) -> None:
+        try:
+            from orchestrator.suite_checkpoint import write_checkpoint
+
+            write_checkpoint(row)
+        except Exception:
+            pass
 
     def _ttl_for(self, session: bool, work_kind: str = "any") -> int:
         if not session:
@@ -283,8 +323,11 @@ class OrchestratorEngine:
 
     def ensure_fleet_running(self, *, force: bool = False) -> dict[str, Any]:
         """Start any stopped terminal/metaeditor unless explicitly held down."""
+        import time as _time
+
         from orchestrator.processctl import process_status, start_process
 
+        _t0 = _time.perf_counter()
         if not self.settings.auto_start_fleet and not force:
             return {"ok": True, "skipped": True, "reason": "auto_start_fleet_disabled", "actions": []}
 
@@ -318,6 +361,7 @@ class OrchestratorEngine:
             cleared_holds = list(self.store.mutate(_clear_holds).get("cleared") or [])
             snap = self.store.snapshot()
 
+        jobs: list[tuple[str, str, str, str]] = []
         for spec in self.terminals.values():
             for component, path, exe in (
                 ("terminal", spec.path, spec.terminal_exe),
@@ -344,38 +388,50 @@ class OrchestratorEngine:
                         }
                     )
                     continue
-                st = process_status(path, exe)
-                if st.get("scan_error"):
-                    actions.append(
-                        {
-                            "terminal_id": spec.id,
-                            "component": component,
-                            "action": "start_failed",
-                            "error": "process_scan_failed",
-                            "scan_error": st.get("scan_error"),
-                        }
-                    )
-                    continue
-                if st.get("running"):
-                    actions.append(
-                        {
-                            "terminal_id": spec.id,
-                            "component": component,
-                            "action": "already_running",
-                            "exe_path": st.get("exe_path"),
-                        }
-                    )
-                    continue
-                # Background start: SW_SHOWMINNOACTIVE + HWND demote (no focus steal).
-                started = start_process(path, exe, background=True)
-                actions.append(
-                    {
-                        "terminal_id": spec.id,
-                        "component": component,
-                        "action": "started" if started.get("ok") else "start_failed",
-                        "result": started,
-                    }
-                )
+                jobs.append((spec.id, component, path, exe))
+
+        def _start_one(job: tuple[str, str, str, str]) -> dict[str, Any]:
+            tid, component, path, exe = job
+            st = process_status(path, exe)
+            if st.get("scan_error"):
+                return {
+                    "terminal_id": tid,
+                    "component": component,
+                    "action": "start_failed",
+                    "error": "process_scan_failed",
+                    "scan_error": st.get("scan_error"),
+                }
+            if st.get("running"):
+                return {
+                    "terminal_id": tid,
+                    "component": component,
+                    "action": "already_running",
+                    "exe_path": st.get("exe_path"),
+                }
+            # Shorter demote wait — background thread finishes demote; MCP returns sooner.
+            started = start_process(path, exe, background=True, demote_wait_sec=2.0)
+            return {
+                "terminal_id": tid,
+                "component": component,
+                "action": "started" if started.get("ok") else "start_failed",
+                "result": started,
+            }
+
+        if jobs:
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+
+            with ThreadPoolExecutor(max_workers=min(6, max(1, len(jobs)))) as pool:
+                futs = [pool.submit(_start_one, j) for j in jobs]
+                for fut in as_completed(futs):
+                    try:
+                        actions.append(fut.result())
+                    except Exception as exc:
+                        actions.append(
+                            {
+                                "action": "start_failed",
+                                "error": f"{type(exc).__name__}: {exc}",
+                            }
+                        )
 
         started_n = sum(1 for a in actions if a.get("action") == "started")
         failed_n = sum(1 for a in actions if a.get("action") == "start_failed")
@@ -421,7 +477,7 @@ class OrchestratorEngine:
                         **demote_process_windows(spec.path, spec.terminal_exe, minimized=True),
                     }
                 )
-        return {
+        out = {
             "ok": failed_n == 0,
             "forced": force,
             "started": started_n,
@@ -430,7 +486,15 @@ class OrchestratorEngine:
             "demote_sweep": demote_sweep,
             "cleared_holds": cleared_holds,
             "background_start": True,
+            "elapsed_ms": round((_time.perf_counter() - _t0) * 1000.0, 1),
         }
+        try:
+            from orchestrator.metrics import ENSURE_FLEET
+
+            ENSURE_FLEET.observe((_time.perf_counter() - _t0))
+        except Exception:
+            pass
+        return out
 
 
     def _terminal_process_running(self, terminal_id: str, *, refresh: bool = False) -> dict[str, Any]:
@@ -478,27 +542,29 @@ class OrchestratorEngine:
         """Cross-slice progress signature tracker. Returns stalled=True when frozen too long."""
         now = _now()
         stall_sec = max(15.0, float(stall_sec))
-        prev = store.get(key) or {}
-        if not signature:
-            signature = prev.get("signature") or ""
-        if signature and signature == prev.get("signature"):
-            since = float(prev.get("since") or now)
-        else:
-            since = now
-        row = {
-            "signature": signature,
-            "since": since,
-            "updated_at": now,
-            "frozen_sec": round(max(0.0, now - since), 1),
-        }
-        if extra:
-            row.update(extra)
-        store[key] = row
-        stalled = bool(signature) and (now - since) >= stall_sec
-        return {"stalled": stalled, **row}
+        with self._progress_stall_lock:
+            prev = store.get(key) or {}
+            if not signature:
+                signature = prev.get("signature") or ""
+            if signature and signature == prev.get("signature"):
+                since = float(prev.get("since") or now)
+            else:
+                since = now
+            row = {
+                "signature": signature,
+                "since": since,
+                "updated_at": now,
+                "frozen_sec": round(max(0.0, now - since), 1),
+            }
+            if extra:
+                row.update(extra)
+            store[key] = row
+            stalled = bool(signature) and (now - since) >= stall_sec
+            return {"stalled": stalled, **row}
 
     def _clear_progress_stall(self, store: dict[str, dict[str, Any]], key: str) -> None:
-        store.pop(key, None)
+        with self._progress_stall_lock:
+            store.pop(key, None)
 
 
     def _set_hold_downs(
@@ -814,8 +880,19 @@ class OrchestratorEngine:
                         allow_official=allow_official,
                         prefer_non_official=prefer_non_official,
                     ):
-                        # Fall through to pick a routing-compatible free box (second lease).
-                        break
+                        # v1.6.21: no silent dual-hold — require allow_multi for second lease.
+                        if allow_multi:
+                            break
+                        return {
+                            "ok": False,
+                            "error": "routing_mismatch_held_lease",
+                            "held_lease": lease.model_dump(),
+                            "requested_work_kind": work_kind,
+                            "hint": (
+                                "Held terminal does not match requested work_kind. "
+                                "Pass allow_multi=true to hold both, or release the held lease first."
+                            ),
+                        }
                     lease.session = bool(session)
                     if work_kind and work_kind != "any":
                         lease.work_kind = work_kind
@@ -957,13 +1034,21 @@ class OrchestratorEngine:
 
     def heartbeat_lease(self, agent_id: str, terminal_id: Optional[str] = None, lease_id: Optional[str] = None) -> dict[str, Any]:
         def _hb(st: OrchestratorState) -> dict[str, Any]:
-            block = self._maintenance_block(st)
-            if block:
-                return block
+            # v1.6.21: heartbeat allowed during maintenance (freeze TTL); only reserve/start blocked.
             self._expire_locked(st)
-            lease = self._find_lease(st, agent_id=agent_id, terminal_id=terminal_id, lease_id=lease_id)
-            if lease is None:
+            matches = self._find_leases(
+                st, agent_id=agent_id, terminal_id=terminal_id, lease_id=lease_id
+            )
+            if not matches:
                 return {"ok": False, "error": "lease_not_found"}
+            if len(matches) > 1 and not terminal_id and not lease_id:
+                return {
+                    "ok": False,
+                    "error": "ambiguous_lease",
+                    "terminals": [m.terminal_id for m in matches],
+                    "hint": "Pass terminal_id (or lease_id) when holding multiple fanout leases.",
+                }
+            lease = matches[0]
             self._touch_lease(lease)
             remaining = max(0.0, lease.expires_at - _now())
             return {
@@ -973,6 +1058,7 @@ class OrchestratorEngine:
                 "remaining_human": _fmt_remaining(remaining),
                 "session_ttl_sec": self._ttl_for(lease.session, lease.work_kind),
                 "listeners": self._listener_count(agent_id),
+                "maintenance_active": bool(st.maintenance and st.maintenance.active),
             }
 
         return self.store.mutate(_hb)
@@ -1206,7 +1292,17 @@ class OrchestratorEngine:
         def _rel(st: OrchestratorState) -> dict[str, Any]:
             nonlocal released_lease, promoted
             self._expire_locked(st)
-            lease = self._find_lease(st, agent_id=agent_id, terminal_id=terminal_id, lease_id=lease_id)
+            matches = self._find_leases(
+                st, agent_id=agent_id, terminal_id=terminal_id, lease_id=lease_id
+            )
+            if len(matches) > 1 and not terminal_id and not lease_id and not force:
+                return {
+                    "ok": False,
+                    "error": "ambiguous_lease",
+                    "terminals": [m.terminal_id for m in matches],
+                    "hint": "Pass terminal_id (or lease_id) when releasing one of multiple fanout leases.",
+                }
+            lease = matches[0] if matches else None
             if lease is None and force:
 
                 if terminal_id and terminal_id in st.leases:
@@ -1249,7 +1345,9 @@ class OrchestratorEngine:
                     "hint": "use force=true + terminal_id to reclaim a ghost lease held by another agent_id",
                 }
             released_lease = lease
+            owner = lease.agent_id
             st.leases.pop(lease.terminal_id, None)
+            remaining = self._agent_lease_count(st, owner)
             if self.settings.release_cooldown_sec > 0:
                 st.cooldowns[lease.terminal_id] = _now() + self.settings.release_cooldown_sec
             promoted = self._promote_waiters_locked(st)
@@ -1259,6 +1357,7 @@ class OrchestratorEngine:
                 "released": lease.terminal_id,
                 "forced": bool(force and lease.agent_id != agent_id),
                 "previous_agent_id": lease.agent_id,
+                "remaining_leases": remaining,
                 "promoted": promoted,
                 "dispatched": dispatched,
                 "cooldown_sec": self.settings.release_cooldown_sec,
@@ -1279,6 +1378,7 @@ class OrchestratorEngine:
                     "purpose": released_lease.purpose,
                     "bot_id": released_lease.bot_id,
                 },
+                remaining_leases=int(result.get("remaining_leases") or 0),
             )
             next_w = ""
             if result.get("promoted"):
@@ -1406,8 +1506,10 @@ class OrchestratorEngine:
                 clear_info = {"held": True}
         else:
             clear_info = {"skipped": True}
+        stop_ok = all(bool(s.get("ok")) for s in stopped) if stopped else True
+        rel_ok = bool(released.get("ok")) if isinstance(released, dict) else True
         return {
-            "ok": True,
+            "ok": bool(rel_ok and stop_ok),
             "released": released,
             "stopped": stopped,
             "kept": sorted(keep),
@@ -1426,7 +1528,19 @@ class OrchestratorEngine:
 
         def _ext(st: OrchestratorState) -> dict[str, Any]:
             expired = self._expire_locked(st)
-            lease = self._find_lease(st, agent_id=agent_id, terminal_id=terminal_id)
+            matches = self._find_leases(st, agent_id=agent_id, terminal_id=terminal_id)
+            if not matches:
+                lease = None
+            elif len(matches) > 1 and not terminal_id:
+                return {
+                    "ok": False,
+                    "error": "ambiguous_lease",
+                    "terminals": [m.terminal_id for m in matches],
+                    "hint": "Pass terminal_id when holding multiple fanout leases.",
+                    "expired": expired,
+                }
+            else:
+                lease = matches[0]
             if not lease:
                 return {"ok": False, "error": "no_lease", "expired": expired}
             add = int(extra_sec) if extra_sec and extra_sec > 0 else self._ttl_for(lease.session, lease.work_kind)
@@ -1591,6 +1705,17 @@ class OrchestratorEngine:
         last: dict[str, Any] = {}
         while _now() < slice_end and _now() < deadline:
             attempts += 1
+            # v1.6.21: if holding official and wanting satellite, allow_multi.
+            allow_multi = False
+            if prefer_non_official and not terminal_id:
+                snap = self.store.snapshot()
+                for L in snap.leases.values():
+                    if L.agent_id != aid or L.expires_at <= _now():
+                        continue
+                    spec = self.terminals.get(L.terminal_id)
+                    if spec and is_official(spec, self.settings.official_terminal_id):
+                        allow_multi = True
+                        break
             last = self.reserve_terminal(
                 agent_id=aid,
                 purpose=purpose,
@@ -1603,7 +1728,23 @@ class OrchestratorEngine:
                 allow_official=not prefer_non_official,
                 fallback_official=True,
                 auto_wait=True,
+                allow_multi=allow_multi,
             )
+            if last.get("error") == "routing_mismatch_held_lease" and not allow_multi:
+                last = self.reserve_terminal(
+                    agent_id=aid,
+                    purpose=purpose,
+                    bot_id=bot_id,
+                    work_kind=work_kind,
+                    terminal_id=terminal_id,
+                    session=session,
+                    prefer_non_official=prefer_non_official,
+                    exclude_terminal_ids=exclude_terminal_ids,
+                    allow_official=not prefer_non_official,
+                    fallback_official=True,
+                    auto_wait=True,
+                    allow_multi=True,
+                )
             if last.get("ok") and last.get("lease"):
                 self._reserve_await_state.pop(aid, None)
                 last["await_attempts"] = attempts
@@ -1985,10 +2126,15 @@ class OrchestratorEngine:
                 [j for j in st.jobs.values() if j.status == JobStatus.queued],
                 key=lambda j: (j.priority, j.created_at),
             )
+            # v1.6.21: never steal another agent's queued job.
             same = [j for j in queued if j.agent_id == agent_id]
-            pick = same[0] if same else (queued[0] if queued else None)
+            pick = same[0] if same else None
             if pick is None:
-                return {"ok": False, "error": "queue_empty"}
+                return {
+                    "ok": False,
+                    "error": "queue_empty",
+                    "hint": "No queued jobs for this agent_id (claim_job does not steal foreign jobs).",
+                }
             pick.status = JobStatus.running
             pick.terminal_id = lease.terminal_id
             pick.lease_id = lease.lease_id
@@ -2167,8 +2313,21 @@ class OrchestratorEngine:
         ordered = sorted(st.wait_queue, key=lambda x: (x.seq, x.created_at))
         remaining: list[WaitRequest] = []
         for wait in ordered:
-            if any(l.agent_id == wait.agent_id and l.expires_at > _now() for l in st.leases.values()):
-                continue
+            held = [
+                l
+                for l in st.leases.values()
+                if l.agent_id == wait.agent_id and l.expires_at > _now()
+            ]
+            if held:
+                # v1.6.21: allow promote to satellite while holding official for test kinds.
+                wk = normalize_work_kind(wait.work_kind)
+                held_official_only = all(
+                    is_official(self.terminals[l.terminal_id], self.settings.official_terminal_id)
+                    for l in held
+                    if l.terminal_id in self.terminals
+                )
+                if not (wk in _TEST_KINDS and held_official_only and not wait.allow_official):
+                    continue
             candidates = pick_candidates(
                 st,
                 self.terminals,
@@ -2180,6 +2339,7 @@ class OrchestratorEngine:
                 work_kind=wait.work_kind,
                 allow_official=wait.allow_official,
                 fallback_official=wait.fallback_official,
+                prefer_non_official=normalize_work_kind(wait.work_kind) in _TEST_KINDS,
                 respect_cooldown=True,
                 now=_now(),
             )
@@ -2229,11 +2389,57 @@ class OrchestratorEngine:
                 return None
             return dict(ended)
 
-    def _signal_session_end(self, agent_id: str, payload: dict[str, Any]) -> None:
+    def _agent_lease_count(self, st: OrchestratorState, agent_id: str) -> int:
+        now = _now()
+        return sum(
+            1
+            for L in st.leases.values()
+            if L.agent_id == agent_id and float(L.expires_at or 0) > now
+        )
+
+    def _signal_session_end(
+        self,
+        agent_id: str,
+        payload: dict[str, Any],
+        *,
+        remaining_leases: int = 0,
+    ) -> None:
+        """Wake session_await listeners.
+
+        v1.6.21: agent-global waiters only finish when remaining_leases==0 so fanout
+        releasing one of N boxes does not end the whole session early.
+        """
+        payload = dict(payload)
+        payload["remaining_leases"] = int(remaining_leases)
+        wake: list[tuple[threading.Event, dict[str, Any]]] = []
         with self._session_lock:
             self._session_end_cache[agent_id] = dict(payload)
-            waiters = self._session_waiters.pop(agent_id, [])
-        for event, box in waiters:
+            waiters = list(self._session_waiters.get(agent_id) or [])
+            if not waiters:
+                return
+            st_await = self._session_await_state.get(agent_id) or {}
+            want_tid = st_await.get("terminal_id")
+            want_lid = st_await.get("lease_id")
+            tid = payload.get("terminal_id")
+            lid = payload.get("lease_id")
+            keep: list[tuple[threading.Event, dict[str, Any]]] = []
+            for event, box in waiters:
+                scoped = bool(want_tid or want_lid)
+                if scoped:
+                    match = (want_tid and want_tid == tid) or (want_lid and want_lid == lid)
+                    if match:
+                        wake.append((event, box))
+                    else:
+                        keep.append((event, box))
+                elif int(remaining_leases) <= 0:
+                    wake.append((event, box))
+                else:
+                    keep.append((event, box))
+            if keep:
+                self._session_waiters[agent_id] = keep
+            else:
+                self._session_waiters.pop(agent_id, None)
+        for event, box in wake:
             box.clear()
             box.update(payload)
             event.set()
@@ -2273,6 +2479,7 @@ class OrchestratorEngine:
                 )
                 if self.settings.release_cooldown_sec > 0:
                     st.cooldowns[tid] = now + self.settings.release_cooldown_sec
+                remaining = self._agent_lease_count(st, lease.agent_id)
                 self._signal_session_end(
                     lease.agent_id,
                     {
@@ -2284,6 +2491,7 @@ class OrchestratorEngine:
                         "purpose": lease.purpose,
                         "bot_id": lease.bot_id,
                     },
+                    remaining_leases=remaining,
                 )
         st.cooldowns = {tid: ts for tid, ts in st.cooldowns.items() if ts > now}
         for job in st.jobs.values():
@@ -3185,6 +3393,9 @@ class OrchestratorEngine:
                 if heartbeat and (_now() - last_hb) >= hb_every:
                     self._renew_lease_quiet(agent_id, tid)
                     last_hb = _now()
+                # v1.6.22: default one-probe — no sleep on MCP request thread.
+                if not allow_long_block:
+                    break
                 time.sleep(poll)
 
 
@@ -3436,12 +3647,26 @@ class OrchestratorEngine:
         fetch_report: bool = True,
         max_sec: Optional[float] = None,
         on_slice: Optional[Any] = None,
+        cancel_check: Optional[Any] = None,
     ) -> dict[str, Any]:
         """Server-side loop of MCP-safe slices until finished (used by suites / internal drain)."""
         hard = float(max_sec if max_sec is not None else self.settings.tester_await_timeout_sec)
         deadline = _now() + max(30.0, hard)
         last: dict[str, Any] = {}
         while _now() < deadline:
+            if callable(cancel_check):
+                try:
+                    if cancel_check():
+                        return {
+                            "ok": False,
+                            "error": "cancelled",
+                            "finished": True,
+                            "continue_await": False,
+                            "run_id": run_id,
+                            "terminal_id": terminal_id,
+                        }
+                except Exception:
+                    pass
             last = self.tester_await(
                 agent_id,
                 run_id,
@@ -3706,6 +3931,21 @@ class OrchestratorEngine:
         assert lease is not None
         tid = lease.terminal_id
         label_list = self._parse_path_list(labels)
+        with self._suite_lock:
+            for sid, srow in self._suites.items():
+                if (
+                    srow.get("agent_id") == agent_id
+                    and srow.get("terminal_id") == tid
+                    and not srow.get("finished")
+                    and str(srow.get("status") or "") in ("running", "cancelling")
+                ):
+                    return {
+                        "ok": False,
+                        "error": "suite_already_running",
+                        "suite_id": sid,
+                        "terminal_id": tid,
+                        "hint": "Cancel or await the running suite before starting another on this terminal.",
+                    }
         suite_id = _new_id("suite")
         t0 = _now()
         row: dict[str, Any] = {
@@ -3724,6 +3964,7 @@ class OrchestratorEngine:
             "results": [],
             "error": None,
             "ok": True,
+            "suite_ok": True,
             "finished": False,
             "cancel_requested": False,
             "continue_on_day_fail": bool(continue_on_day_fail),
@@ -3809,7 +4050,11 @@ class OrchestratorEngine:
                                     row["progress_description"] = f"draining previous {prev}"
                                 if prev and prev not in ("0", "None", "null"):
                                     drained = self._await_until_done(
-                                        agent_id, prev, terminal_id=tid, fetch_report=True
+                                        agent_id,
+                                        prev,
+                                        terminal_id=tid,
+                                        fetch_report=True,
+                                        cancel_check=_cancelled,
                                     )
                                     if not drained.get("finished"):
                                         last_fail = {
@@ -3940,6 +4185,7 @@ class OrchestratorEngine:
                                 terminal_id=tid,
                                 fetch_report=True,
                                 on_slice=_on_slice,
+                                cancel_check=_cancelled,
                             )
 
                             rep = waited.get("report") if isinstance(waited, dict) else None
@@ -4055,6 +4301,13 @@ class OrchestratorEngine:
                                 row["progress_description"] = (
                                     f"done {label} ({i + 1}/{len(paths)}) profit={profit}"
                                 )
+                            self._checkpoint_suite(row)
+                            try:
+                                from orchestrator.metrics import observe_suite_day
+
+                                observe_suite_day("ok")
+                            except Exception:
+                                pass
                             day_ok = True
 
                             time.sleep(1.25)
@@ -4111,6 +4364,13 @@ class OrchestratorEngine:
                                     f"skip-fail {label} ({i + 1}/{len(paths)}) "
                                     f"err={fail_item['error']}"
                                 )
+                            self._checkpoint_suite(row)
+                            try:
+                                from orchestrator.metrics import observe_suite_day
+
+                                observe_suite_day("fail")
+                            except Exception:
+                                pass
 
                             time.sleep(1.0)
                             continue
@@ -4128,6 +4388,13 @@ class OrchestratorEngine:
                             row["failed_labels"] = fails
                             row["finished"] = True
                             row["finished_at"] = _now()
+                        self._checkpoint_suite(row)
+                        try:
+                            from orchestrator.metrics import observe_suite_day
+
+                            observe_suite_day("fail")
+                        except Exception:
+                            pass
                         return
                 with self._suite_lock:
                     fails_n = int(row.get("fail_count") or 0)
@@ -4143,6 +4410,7 @@ class OrchestratorEngine:
                     row["current_run_id"] = None
                     if fails_n and not row.get("error"):
                         row["error"] = "suite_partial_failures"
+                self._checkpoint_suite(row)
             except Exception as exc:
                 with self._suite_lock:
                     row["status"] = "failed"
@@ -4301,7 +4569,19 @@ class OrchestratorEngine:
         if out.get("started_at"):
             end = out.get("finished_at") or _now()
             elapsed = round(float(end) - float(out["started_at"]), 3)
-        out["ok"] = True if out.get("error") is None else bool(out.get("ok"))
+        # v1.6.21: ok = tool envelope; suite_ok = domain outcome.
+        tool_miss = out.get("error") in (
+            "suite_not_found",
+            "suite_id_required",
+            "suite_agent_mismatch",
+        )
+        domain_ok = bool(out.get("suite_ok", out.get("ok", True)))
+        if out.get("error") and not tool_miss:
+            domain_ok = False
+        if int(out.get("fail_count") or 0) > 0 and out.get("finished"):
+            domain_ok = False
+        out["suite_ok"] = domain_ok and not tool_miss
+        out["ok"] = not tool_miss
         out["elapsed_sec"] = elapsed
         out["continue_poll"] = not bool(out.get("finished"))
         out["continue_await"] = not bool(out.get("finished"))
@@ -4383,7 +4663,16 @@ class OrchestratorEngine:
                 if not alive.get("running"):
                     if sid:
                         self._clear_progress_stall(self._suite_progress_state, sid)
+                        with self._suite_lock:
+                            srow = self._suites.get(sid)
+                            if srow and not srow.get("finished"):
+                                srow["cancel_requested"] = True
+                                srow["error"] = "terminal_process_dead"
+                                srow["suite_ok"] = False
+                                srow["ok"] = False
+                                srow["status"] = "cancelling"
                     last["ok"] = False
+                    last["suite_ok"] = False
                     last["continue_await"] = False
                     last["continue_poll"] = False
                     last["error"] = "terminal_process_dead"
@@ -4407,7 +4696,29 @@ class OrchestratorEngine:
                 )
                 if stall.get("stalled"):
                     self._clear_progress_stall(self._suite_progress_state, sid)
+                    with self._suite_lock:
+                        srow = self._suites.get(sid)
+                        if srow and not srow.get("finished"):
+                            srow["cancel_requested"] = True
+                            srow["error"] = "suite_stalled"
+                            srow["suite_ok"] = False
+                            srow["ok"] = False
+                            srow["status"] = "cancelling"
+                    try:
+                        rid = str(last.get("current_run_id") or "")
+                        if rid and rid not in {"0", "None", "null"}:
+                            self.mcp_tool(
+                                agent_id,
+                                "tester_stop",
+                                {"run_id": rid},
+                                terminal_id=tid,
+                                target="terminal",
+                                timeout_sec=30.0,
+                            )
+                    except Exception:
+                        pass
                     last["ok"] = False
+                    last["suite_ok"] = False
                     last["continue_await"] = False
                     last["continue_poll"] = False
                     last["error"] = "suite_stalled"

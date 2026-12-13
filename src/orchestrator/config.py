@@ -95,8 +95,14 @@ def load_settings(config_path: Path | None = None) -> Settings:
     for row in raw.get("terminals", []) or []:
         spec = TerminalSpec.model_validate(row)
         token = os.getenv(spec.token_env, "").strip() if spec.token_env else ""
+        inline = str(row.get("token") or "").strip()
         if not token:
-            token = str(row.get("token") or "").strip()
+            token = inline
+        if inline and os.getenv("ORCH_STRICT_SECRETS", "").strip().lower() in ("1", "true", "yes"):
+            raise ValueError(
+                f"terminal '{spec.id}' has inline YAML token but ORCH_STRICT_SECRETS=1 — "
+                f"move secret to env {spec.token_env or 'ORCH_TOKEN_*'}"
+            )
         spec.token = token
         if not spec.label:
             spec.label = spec.id
