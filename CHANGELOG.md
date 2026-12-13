@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.7.2
+
+- Demote skip/hide GDI+ helper HWNDs (`GDI+ Window`) so satellite MetaEditor/terminal
+  no longer appear twice on the taskbar after background start
+
 ## 1.7.1
 
 - Platform: structlog JSON logs, prometheus `/metrics` ops port + `orchestrator_metrics`

@@ -14,6 +14,7 @@ _PROC_CACHE: dict[str, Any] = {"at": 0.0, "rows": []}
 _PROC_CACHE_TTL = 2.0
 
 # Win32 ShowWindow / SetWindowPos (background start without focus steal).
+_SW_HIDE = 0
 _SW_SHOWNOACTIVATE = 4
 _SW_SHOWMINNOACTIVE = 7
 _SWP_NOSIZE = 0x0001
@@ -24,11 +25,43 @@ _STARTF_USESHOWWINDOW = 0x00000001
 _CREATE_NEW_PROCESS_GROUP = 0x00000200
 
 
-def _demote_windows_for_pid(pid: int, *, minimized: bool = True) -> dict[str, Any]:
-    """Push all top-level windows of pid to background without activating them.
+def is_helper_top_level_window(title: str, class_name: str) -> bool:
+    """True for non-UI HWNDs (GDI+ hook, IME, tooltips) that must never be shown.
 
-    Used after start/restart so satellite MT5 packages do not jump over the
-    user's foreground apps (Cursor, browser, etc.).
+    v1.6.19 demoted *every* top-level HWND of terminal64/metaeditor64. Showing
+    the hidden ``GDI+ Window`` with SW_SHOWMINNOACTIVE puts a second taskbar
+    tile next to MetaEditor.
+    """
+    t = (title or "").strip().lower()
+    c = (class_name or "").strip().lower()
+    if "gdi+" in t or "gdi+" in c or t.startswith("gdi+"):
+        return True
+    if "hook window" in c:
+        return True
+    if c in ("msctls_statusbar32", "tooltip", "tooltips_class32"):
+        return True
+    if t in ("default ime", "msctfime ui"):
+        return True
+    return False
+
+
+def _hwnd_title(user32, hwnd) -> str:
+    buf = ctypes.create_unicode_buffer(512)
+    user32.GetWindowTextW(hwnd, buf, 512)
+    return buf.value or ""
+
+
+def _hwnd_class(user32, hwnd) -> str:
+    buf = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(hwnd, buf, 256)
+    return buf.value or ""
+
+
+def _demote_windows_for_pid(pid: int, *, minimized: bool = True) -> dict[str, Any]:
+    """Push real app windows of pid to background without activating them.
+
+    Skips (and re-hides) GDI+/IME helper HWNDs so they never appear as a
+    second taskbar button.
     """
     if os.name != "nt" or int(pid or 0) <= 0:
         return {"ok": True, "skipped": True, "touched": 0, "pid": int(pid or 0)}
@@ -37,11 +70,13 @@ def _demote_windows_for_pid(pid: int, *, minimized: bool = True) -> dict[str, An
     # Win32 BOOL is 4 bytes (c_int); c_bool is 1 byte and breaks EnumWindows ABI.
     WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     show_cmd = _SW_SHOWMINNOACTIVE if minimized else _SW_SHOWNOACTIVATE
-    touched = {"n": 0}
+    stats = {"n": 0, "hidden_helpers": 0, "skipped": 0}
     target_pid = int(pid)
 
     user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
     user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
     user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
     user32.ShowWindow.restype = wintypes.BOOL
     user32.SetWindowPos.argtypes = [
@@ -61,7 +96,22 @@ def _demote_windows_for_pid(pid: int, *, minimized: bool = True) -> dict[str, An
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(proc_id))
         if int(proc_id.value) != target_pid:
             return True
-        # Demote every top-level HWND so splash/main never steal focus.
+        title = _hwnd_title(user32, hwnd)
+        cls = _hwnd_class(user32, hwnd)
+        if is_helper_top_level_window(title, cls):
+            # If a previous demote already leaked the GDI+ HWND onto the taskbar, hide it.
+            if user32.IsWindowVisible(hwnd):
+                user32.ShowWindow(hwnd, _SW_HIDE)
+                stats["hidden_helpers"] += 1
+            else:
+                stats["skipped"] += 1
+            return True
+        visible = bool(user32.IsWindowVisible(hwnd))
+        # Never ShowWindow() a hidden helper/splash-less HWND — that is what
+        # materialized "GDI+ Window" on the taskbar.
+        if not visible and not title.strip():
+            stats["skipped"] += 1
+            return True
         user32.ShowWindow(hwnd, show_cmd)
         user32.SetWindowPos(
             hwnd,
@@ -72,16 +122,23 @@ def _demote_windows_for_pid(pid: int, *, minimized: bool = True) -> dict[str, An
             0,
             _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE,
         )
-        touched["n"] += 1
+        stats["n"] += 1
         return True
 
     try:
         user32.EnumWindows(_enum_cb, 0)
-        return {"ok": True, "touched": int(touched["n"]), "pid": target_pid, "minimized": bool(minimized)}
+        return {
+            "ok": True,
+            "touched": int(stats["n"]),
+            "hidden_helpers": int(stats["hidden_helpers"]),
+            "skipped_helpers": int(stats["skipped"]),
+            "pid": target_pid,
+            "minimized": bool(minimized),
+        }
     except Exception as exc:
         return {
             "ok": False,
-            "touched": int(touched["n"]),
+            "touched": int(stats["n"]),
             "pid": target_pid,
             "error": f"{type(exc).__name__}: {exc}",
         }
