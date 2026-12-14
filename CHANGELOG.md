@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.7.4
+
+- Fix CI `test_routing_mismatch_held_lease`: empty fleet map no longer treats every
+  sticky renew as a fit — use `official_terminal_id` when TerminalSpec is missing
+
 ## 1.7.3
 
 - Fix stale pooled MCP sessions after `terminal_process` start/stop/restart: drop

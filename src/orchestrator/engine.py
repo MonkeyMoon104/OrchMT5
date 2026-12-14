@@ -181,12 +181,19 @@ class OrchestratorEngine:
         allow_official: bool,
         prefer_non_official: bool,
     ) -> bool:
-        """True when renewing ``lease`` satisfies the new work_kind / routing flags."""
+        """True when renewing ``lease`` satisfies the new work_kind / routing flags.
+
+        v1.7.4: when the fleet map is empty (CI / missing terminals.yaml), still apply
+        official-id routing via ``settings.official_terminal_id`` instead of blindly
+        returning True (that renewed official for backtest and broke the golden test).
+        """
         spec = self.terminals.get(lease.terminal_id)
-        if spec is None:
-            return True
         wk = normalize_work_kind(work_kind)
-        off = is_official(spec, self.settings.official_terminal_id)
+        if spec is None:
+            off_id = (self.settings.official_terminal_id or "official").strip()
+            off = lease.terminal_id == off_id
+        else:
+            off = is_official(spec, self.settings.official_terminal_id)
         if wk in _COMPILE_KINDS:
             return bool(off)
         if wk in _TEST_KINDS or prefer_non_official:
