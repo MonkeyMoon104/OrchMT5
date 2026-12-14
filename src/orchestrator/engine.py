@@ -15,7 +15,7 @@ from typing import Any, Optional
 from orchestrator import __version__
 from orchestrator import tester_guards
 from orchestrator.config import Settings
-from orchestrator.mcp_gateway import call_terminal_tool
+from orchestrator.mcp_gateway import call_terminal_tool, drop_bridges_for_urls
 from orchestrator.models import (
     DialogueMessage,
     HoldDownInfo,
@@ -701,6 +701,21 @@ class OrchestratorEngine:
             "hint": "Use mcp_name / metaeditor.mcp_name in Cursor MCP. path is mandatory install folder for restart/start.",
         }
 
+    def _invalidate_terminal_mcp_bridges(self, terminal_id: str) -> int:
+        """Drop pooled MCP sessions for terminal (+ paired MetaEditor) after process churn.
+
+        v1.7.3: terminal64 restart leaves OrchMT5 holding a dead Mcp-Session-Id; subsequent
+        tools/call then return http_404 until the HTTP daemon is restarted. Clearing the
+        pool forces a fresh initialize on the next call.
+        """
+        spec = self.terminals.get(terminal_id)
+        if spec is None:
+            return 0
+        urls = [spec.url]
+        if spec.metaeditor is not None and getattr(spec.metaeditor, "url", ""):
+            urls.append(spec.metaeditor.url)
+        return drop_bridges_for_urls(*urls)
+
     def terminal_process(
         self,
         terminal_id: str,
@@ -752,6 +767,11 @@ class OrchestratorEngine:
                     }
                 )
 
+        bridges_dropped = 0
+        if act in ("stop", "start", "restart"):
+            # Invalidate before/after process churn so callers never reuse a dead session.
+            bridges_dropped = self._invalidate_terminal_mcp_bridges(terminal_id)
+
         if comp in ("both", "all"):
             term = run_component_action(spec.path, spec.terminal_exe, act)
             me_out: Optional[dict[str, Any]] = None
@@ -759,6 +779,10 @@ class OrchestratorEngine:
                 me_out = run_component_action(spec.metaeditor.path or spec.path, spec.metaeditor.exe, act)
             elif act != "status":
                 me_out = {"ok": False, "error": "metaeditor_not_configured"}
+            if act in ("stop", "start", "restart"):
+                bridges_dropped = max(
+                    bridges_dropped, self._invalidate_terminal_mcp_bridges(terminal_id)
+                )
             ok = bool(term.get("ok")) and (me_out is None or bool(me_out.get("ok")) or act == "status")
             return {
                 "ok": ok,
@@ -768,21 +792,32 @@ class OrchestratorEngine:
                 "terminal": term,
                 "metaeditor": me_out,
                 "hold_downs": hold_info,
+                "bridges_dropped": bridges_dropped,
                 "hint": "stop marks hold-down (no auto-start). start/restart clears it.",
             }
         if comp in ("metaeditor", "editor"):
             if spec.metaeditor is None:
                 return {"ok": False, "error": "metaeditor_not_configured", "terminal_id": terminal_id}
             out = run_component_action(spec.metaeditor.path or spec.path, spec.metaeditor.exe, act)
+            if act in ("stop", "start", "restart"):
+                bridges_dropped = max(
+                    bridges_dropped, self._invalidate_terminal_mcp_bridges(terminal_id)
+                )
             out["terminal_id"] = terminal_id
             out["component"] = "metaeditor"
             out["hold_downs"] = hold_info
+            out["bridges_dropped"] = bridges_dropped
             out["hint"] = "stop marks hold-down (no auto-start). start/restart clears it."
             return out
         out = run_component_action(spec.path, spec.terminal_exe, act)
+        if act in ("stop", "start", "restart"):
+            bridges_dropped = max(
+                bridges_dropped, self._invalidate_terminal_mcp_bridges(terminal_id)
+            )
         out["terminal_id"] = terminal_id
         out["component"] = "terminal"
         out["hold_downs"] = hold_info
+        out["bridges_dropped"] = bridges_dropped
         out["hint"] = "stop marks hold-down (no auto-start). start/restart clears it."
         return out
 
@@ -3796,20 +3831,35 @@ class OrchestratorEngine:
                     )
                     return err
                 last_fail = err
+                err_name = str(started.get("error") or "")
                 if tid_pref:
-                    try:
-                        self.terminal_process(
-                            tid_pref,
-                            component="both",
-                            action="restart",
-                            reason=f"run_and_await_start_failed_attempt_{attempt}",
-                            by=agent_id,
-                        )
-                    except Exception:
-                        pass
-
-                    time.sleep(6.0)
-                    self._wait_terminal_mcp_ready(tid_pref, timeout_sec=40.0, poll_sec=1.5)
+                    # v1.7.3: stale-session 404 → drop bridges + soft wait (no process restart).
+                    # Process restart is last resort (attempt>=3) because it re-poisons the pool.
+                    if attempt < 3 and (
+                        err_name.startswith("http_404")
+                        or err_name.startswith("http_401")
+                        or started.get("bridge_reinit")
+                    ):
+                        self._invalidate_terminal_mcp_bridges(tid_pref)
+                        time.sleep(3.0 + attempt)
+                        self._wait_terminal_mcp_ready(tid_pref, timeout_sec=30.0, poll_sec=1.25)
+                    elif attempt >= 3:
+                        try:
+                            self.terminal_process(
+                                tid_pref,
+                                component="both",
+                                action="restart",
+                                reason=f"run_and_await_start_failed_attempt_{attempt}",
+                                by=agent_id,
+                            )
+                        except Exception:
+                            pass
+                        time.sleep(6.0)
+                        self._wait_terminal_mcp_ready(tid_pref, timeout_sec=40.0, poll_sec=1.5)
+                    else:
+                        self._invalidate_terminal_mcp_bridges(tid_pref)
+                        time.sleep(4.0)
+                        self._wait_terminal_mcp_ready(tid_pref, timeout_sec=30.0, poll_sec=1.25)
                 continue
             run_id = str(started.get("run_id") or "")
             if not run_id and isinstance(started.get("data"), dict):
@@ -3824,10 +3874,12 @@ class OrchestratorEngine:
                 "attempt": attempt,
             }
             if tid_pref:
-                if attempt == 1:
-
-                    time.sleep(4.0)
-                    self._wait_terminal_mcp_ready(tid_pref, timeout_sec=25.0, poll_sec=1.25)
+                # v1.7.3: prefer soft settle (attempts 1–2). Restart only on final attempt —
+                # early restarts caused official MCP http_404 storms via stale pooled sessions.
+                if attempt < 3:
+                    self._invalidate_terminal_mcp_bridges(tid_pref)
+                    time.sleep(6.0 + 2.0 * attempt)
+                    self._wait_terminal_mcp_ready(tid_pref, timeout_sec=35.0, poll_sec=1.25)
                 else:
                     try:
                         self.terminal_process(

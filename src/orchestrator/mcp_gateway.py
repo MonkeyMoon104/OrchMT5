@@ -1,4 +1,4 @@
-"""Pooled sync MCP gateway for MetaTrader / MetaEditor HTTP endpoints (v1.6.22)."""
+"""Pooled sync MCP gateway for MetaTrader / MetaEditor HTTP endpoints (v1.7.3)."""
 from __future__ import annotations
 
 import json
@@ -186,6 +186,11 @@ class PooledMcpBridge:
             parsed["_tool"] = name
             return parsed
 
+    def reset_session(self) -> None:
+        """Drop MCP session id so the next call re-runs initialize."""
+        with self._lock:
+            self._session_id = ""
+
     def close(self) -> None:
         try:
             self._client.close()
@@ -214,6 +219,56 @@ def get_bridge(
         return br
 
 
+def drop_bridge(url: str, token: str = "") -> bool:
+    """Close and remove one pooled bridge (url, token)."""
+    key = ((url or "").rstrip("/"), (token or "").strip())
+    with _POOL_LOCK:
+        br = _BRIDGES.pop(key, None)
+    if br is None:
+        return False
+    try:
+        br.close()
+    except Exception:
+        pass
+    return True
+
+
+def drop_bridges_for_urls(*urls: str) -> int:
+    """Close/remove every pooled bridge whose URL matches any of the given endpoints."""
+    targets = {(u or "").rstrip("/") for u in urls if (u or "").strip()}
+    if not targets:
+        return 0
+    dropped = 0
+    with _POOL_LOCK:
+        keys = [k for k in list(_BRIDGES.keys()) if k[0] in targets]
+        for key in keys:
+            br = _BRIDGES.pop(key, None)
+            if br is None:
+                continue
+            try:
+                br.close()
+            except Exception:
+                pass
+            dropped += 1
+    return dropped
+
+
+def pool_size() -> int:
+    with _POOL_LOCK:
+        return len(_BRIDGES)
+
+
+def _stale_session_error(exc: McpBridgeError) -> bool:
+    err = str(exc)
+    return (
+        err.startswith("http_404")
+        or err.startswith("http_401")
+        or err.startswith("http_410")
+        or "missing_session" in err
+        or err.startswith("initialize_failed")
+    )
+
+
 def call_terminal_tool(
     url: str,
     token: str,
@@ -223,7 +278,11 @@ def call_terminal_tool(
     timeout_sec: float = 30.0,
     terminal_id: str = "",
 ) -> dict[str, Any]:
-    """Drop-in replacement for mcp_bridge.call_terminal_tool with pooling + SSE + retry."""
+    """Drop-in replacement for mcp_bridge.call_terminal_tool with pooling + SSE + retry.
+
+    v1.7.3: on stale MCP session (http_404/401 after terminal restart), drop the pooled
+    bridge and retry tools/call once with a fresh initialize — avoids orch HTTP restart.
+    """
     tid = terminal_id or url
     if FLEET_CIRCUIT.is_open(tid):
         return {
@@ -234,36 +293,49 @@ def call_terminal_tool(
             "tool": tool,
             "circuit": FLEET_CIRCUIT.snapshot(),
         }
-    bridge = get_bridge(url, token, timeout_sec=timeout_sec, terminal_id=tid)
     t0 = time.perf_counter()
+    retried = False
+    last_exc: Optional[McpBridgeError] = None
+    for attempt in range(2):
+        bridge = get_bridge(url, token, timeout_sec=timeout_sec, terminal_id=tid)
+        try:
+            res = bridge.call_tool(tool, arguments or {}, timeout=timeout_sec)
+            res["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+            res["session_id"] = bridge._session_id
+            res["pooled"] = True
+            if retried:
+                res["bridge_reinit"] = True
+            FLEET_CIRCUIT.record_success(tid)
+            try:
+                from orchestrator.metrics import observe_mcp
+
+                observe_mcp(tid, tool, bool(res.get("ok", True)))
+            except Exception:
+                pass
+            return res
+        except McpBridgeError as exc:
+            last_exc = exc
+            if attempt == 0 and _stale_session_error(exc):
+                drop_bridge(url, token)
+                retried = True
+                continue
+            break
+    assert last_exc is not None
+    FLEET_CIRCUIT.record_failure(tid)
     try:
-        res = bridge.call_tool(tool, arguments or {}, timeout=timeout_sec)
-        res["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
-        res["session_id"] = bridge._session_id
-        res["pooled"] = True
-        FLEET_CIRCUIT.record_success(tid)
-        try:
-            from orchestrator.metrics import observe_mcp
+        from orchestrator.metrics import observe_mcp
 
-            observe_mcp(tid, tool, bool(res.get("ok", True)))
-        except Exception:
-            pass
-        return res
-    except McpBridgeError as exc:
-        FLEET_CIRCUIT.record_failure(tid)
-        try:
-            from orchestrator.metrics import observe_mcp
-
-            observe_mcp(tid, tool, False)
-        except Exception:
-            pass
-        return {
-            "ok": False,
-            "is_error": True,
-            "error": str(exc),
-            "detail": exc.detail,
-            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
-            "tool": tool,
-            "pooled": True,
-            "circuit_open": FLEET_CIRCUIT.is_open(tid),
-        }
+        observe_mcp(tid, tool, False)
+    except Exception:
+        pass
+    return {
+        "ok": False,
+        "is_error": True,
+        "error": str(last_exc),
+        "detail": last_exc.detail,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        "tool": tool,
+        "pooled": True,
+        "bridge_reinit": retried,
+        "circuit_open": FLEET_CIRCUIT.is_open(tid),
+    }

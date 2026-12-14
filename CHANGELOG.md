@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.7.3
+
+- Fix stale pooled MCP sessions after `terminal_process` start/stop/restart: drop
+  bridge(s) for terminal + MetaEditor URLs so the next `tools/call` re-initializes
+  instead of returning persistent `http_404` (no more orch HTTP restart workaround)
+- `call_terminal_tool`: one automatic reinit retry on `http_404` / `http_401` / dead session
+- `tester_run_and_await`: prefer soft settle on `missing_run_id` / start 404 (attempts 1–2);
+  process restart only on final attempt to avoid re-poisoning the pool
+
 ## 1.7.2
 
 - Demote skip/hide GDI+ helper HWNDs (`GDI+ Window`) so satellite MetaEditor/terminal
