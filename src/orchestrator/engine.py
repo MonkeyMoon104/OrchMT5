@@ -3881,12 +3881,13 @@ class OrchestratorEngine:
                 "attempt": attempt,
             }
             if tid_pref:
-                # v1.7.3: prefer soft settle (attempts 1–2). Restart only on final attempt —
-                # early restarts caused official MCP http_404 storms via stale pooled sessions.
+                # v1.7.5: keep soft settle short so Cursor MCP tool calls do not time out
+                # (F213: long 35s+ sleeps × attempts made run_and_await return opaque tool_error).
+                # Prefer bridge invalidate + brief ready wait; process restart only on final attempt.
                 if attempt < 3:
                     self._invalidate_terminal_mcp_bridges(tid_pref)
-                    time.sleep(6.0 + 2.0 * attempt)
-                    self._wait_terminal_mcp_ready(tid_pref, timeout_sec=35.0, poll_sec=1.25)
+                    time.sleep(2.0 + attempt)
+                    self._wait_terminal_mcp_ready(tid_pref, timeout_sec=12.0, poll_sec=1.0)
                 else:
                     try:
                         self.terminal_process(
@@ -3898,15 +3899,21 @@ class OrchestratorEngine:
                         )
                     except Exception:
                         pass
-                    time.sleep(6.0)
-                    self._wait_terminal_mcp_ready(tid_pref, timeout_sec=40.0, poll_sec=1.5)
+                    time.sleep(5.0)
+                    self._wait_terminal_mcp_ready(tid_pref, timeout_sec=25.0, poll_sec=1.25)
         if not run_id or run_id.strip() in {"0", "None", "null"}:
-            return last_fail or {
+            out = last_fail or {
                 "ok": False,
                 "error": "missing_run_id",
                 "start": started,
                 "config_path_resolved": resolved_cfg,
             }
+            out.setdefault(
+                "hint",
+                "Tester returned run_id=0. Soft-settled bridges; re-call after MW sync / "
+                "orchestrator_terminal_process restart if cold. Prefer suite for multi-day.",
+            )
+            return out
         tid_use = tid_pref or terminal_id or str(started.get("terminal_id") or "")
         if not tid_use:
             lease, _err = self._require_lease(agent_id, terminal_id=None)

@@ -18,7 +18,7 @@ mcp = MCPServer(
     "orchmt5",
     version=__version__,
     instructions=(
-        "OrchMT5 (MCP MetaTrader Orchestrator) v1.7.4. "
+        "OrchMT5 (MCP MetaTrader Orchestrator) v1.7.5. "
         "Coordinates exclusive access to a MetaTrader 5 terminal fleet for multiple AI agents. "
         "Always call orchestrator_status first; if maintenance.active, wait until it clears. "
         "Reserve a session lease (session=true), hold it for the whole session, heartbeat, release once. "

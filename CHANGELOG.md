@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.7.5
+
+- `tester_run_and_await` missing_run_id soft-settle: shorter bridge wait (≤12s) so
+  Cursor MCP calls do not opaque-timeout during cold-tester storms (F213)
+- Clearer `hint` on missing_run_id return (re-call after MW sync / process restart)
+
 ## 1.7.4
 
 - Fix CI `test_routing_mismatch_held_lease`: empty fleet map no longer treats every

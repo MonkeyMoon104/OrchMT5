@@ -1,6 +1,6 @@
 [project]
 name = "orchmt5"
-version = "1.7.4"
+version = "1.7.5"
 description = "OrchMT5 - MCP MetaTrader Orchestrator for multi-AI MetaTrader 5 fleets"
 requires-python = ">=3.11"
 dependencies = [
