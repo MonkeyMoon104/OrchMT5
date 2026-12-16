@@ -162,9 +162,11 @@ def suite_day_looks_contaminated(
     Returns an empty string when clean, otherwise a short reason code.
     """
     sym = normalize_symbol(str(metrics.get("symbol") or ""))
-    if sym in {"EURUSD"}:
-        return "symbol_eurusd_fallback"
     exp = normalize_symbol(expected_symbol)
+    # EURUSD is contamination only when the INI did NOT ask for EURUSD
+    # (Market Pure validators intentionally use Symbol=EURUSD).
+    if sym in {"EURUSD"} and exp != "EURUSD":
+        return "symbol_eurusd_fallback"
     if exp and not sym:
         return "symbol_missing"
     if exp and sym and exp != sym:

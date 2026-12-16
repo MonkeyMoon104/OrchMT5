@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.7.6
+
+- `suite_day_looks_contaminated`: allow intentional `Symbol=EURUSD` when the Tester
+  INI expected symbol is EURUSD (Market Pure validators). Still flags EURUSD when the
+  INI asked for gold/MASTER (true fallback contamination).
+
 ## 1.7.5
 
 - `tester_run_and_await` missing_run_id soft-settle: shorter bridge wait (≤12s) so

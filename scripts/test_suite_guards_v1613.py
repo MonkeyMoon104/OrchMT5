@@ -63,9 +63,18 @@ def test_empty_ok_accepts_real_zero_day() -> None:
 def test_eurusd() -> None:
     assert (
         OrchestratorEngine._suite_day_looks_contaminated(
-            {"symbol": "EURUSD", "generated_ticks": 90000, "trades": 0}
+            {"symbol": "EURUSD", "generated_ticks": 90000, "trades": 0},
+            expected_symbol="XAUUSD_MASTER",
         )
         == "symbol_eurusd_fallback"
+    )
+    # Intentional Market Pure validator INI
+    assert (
+        OrchestratorEngine._suite_day_looks_contaminated(
+            {"symbol": "EURUSD", "generated_ticks": 90000, "trades": 3, "profit": -2.9},
+            expected_symbol="EURUSD",
+        )
+        == ""
     )
 
 
